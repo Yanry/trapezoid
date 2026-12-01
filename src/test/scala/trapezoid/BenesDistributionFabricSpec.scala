@@ -389,6 +389,112 @@ class BenesDistributionFabricSpec extends AnyFunSuite {
     }
   }
 
+  test("shared small solver preserves operand ownership through stalls failure and reset") {
+    val sharedCfg = cfg.copy(macLanes = 16, outputLanes = 16)
+    val aRoutes = Vector(
+      Vector(0, 0, 2, 4, 6, 6, 8, 10, 8, 10, 12, -1, -1, -1, -1, -1),
+      Vector.fill(16)(7),
+      (0 until 16).reverse.toVector)
+    val bRoutes = Vector(
+      Vector(4, 6, 8, 12, 3, 0, 2, 6, 10, 14, 1, 3, -1, -1, -1, -1),
+      (0 until 16).toVector,
+      Vector.fill(16)(-1))
+    val routes = Vector(aRoutes, bRoutes)
+    simConfig.compile {
+      val dut = new OperandSharedBenesRouteControlGenerator(sharedCfg)
+      dut.solver.io.searchCycles.simPublic()
+      dut.solver.io.backtrackCount.simPublic()
+      dut
+    }.doSim { dut =>
+      dut.clockDomain.forkStimulus(10)
+      for (side <- 0 until 2) {
+        dut.io.starts(side).valid #= false
+        dut.io.starts(side).payload.routeValid #= 0
+        for (lane <- 0 until 16) dut.io.starts(side).payload.sourceIndices(lane) #= 0
+        dut.io.results(side).ready #= false
+      }
+      dut.clockDomain.waitSampling(10)
+      val sent = Array(0, 0)
+      val received = Array(0, 0)
+      val held = Array.fill[Option[(Boolean, BigInt)]](2)(None)
+      var cycle = 0
+      while (received.sum < 6 && cycle < 10000) {
+        for (side <- 0 until 2) {
+          val pending = sent(side) < routes(side).size
+          dut.io.starts(side).valid #= (pending && (side == 1 || received(1) >= sent(0)))
+          val mapping = if (pending) routes(side)(sent(side)) else Vector.fill(16)(15)
+          dut.io.starts(side).payload.routeValid #= mapping.zipWithIndex.foldLeft(BigInt(0)) {
+            case (mask, (source, lane)) => if (source >= 0) mask.setBit(lane) else mask
+          }
+          for (lane <- 0 until 16) {
+            dut.io.starts(side).payload.sourceIndices(lane) #= scala.math.max(0, mapping(lane))
+          }
+          dut.io.results(side).ready #= (cycle % (11 + 2 * side) >= 6 + side)
+        }
+        sleep(1)
+        assert(!(dut.io.results(0).valid.toBoolean && dut.io.results(1).valid.toBoolean))
+        for (side <- 0 until 2) {
+          if (dut.io.starts(side).valid.toBoolean && dut.io.starts(side).ready.toBoolean) {
+            sent(side) += 1
+          }
+          val result = dut.io.results(side)
+          if (result.valid.toBoolean) {
+            val snapshot = (result.payload.routable.toBoolean, result.payload.controls.toBigInt)
+            held(side).foreach(previous => assert(previous == snapshot))
+            assert(received(side) < sent(side))
+            val expectedRoutable = !(side == 1 && received(side) == 0)
+            assert(snapshot._1 == expectedRoutable)
+            if (expectedRoutable) {
+              val actual = mappingFromControls((0 until 16).toVector, snapshot._2)
+              for ((source, lane) <- routes(side)(received(side)).zipWithIndex if source >= 0) {
+                assert(actual(lane) == source)
+              }
+            }
+            if (result.ready.toBoolean) {
+              received(side) += 1
+              held(side) = None
+            } else held(side) = Some(snapshot)
+          } else assert(held(side).isEmpty)
+        }
+        dut.clockDomain.waitSampling()
+        cycle += 1
+      }
+      assert(received.toVector == Vector(3, 3))
+      dut.io.starts(0).valid #= false
+      dut.io.starts(1).valid #= false
+      dut.clockDomain.waitSampling(2)
+      sleep(1)
+      assert((0 until 2).map(dut.io.searchCycles(_).toLong).sum == dut.solver.io.searchCycles.toLong)
+      assert((0 until 2).map(dut.io.backtrackCount(_).toLong).sum == dut.solver.io.backtrackCount.toLong)
+      assert(dut.io.searchCycles(0).toLong > 0 && dut.io.searchCycles(1).toLong > 0)
+
+      dut.io.starts(1).payload.routeValid #= 65535
+      for (lane <- 0 until 16) dut.io.starts(1).payload.sourceIndices(lane) #= 15 - lane
+      dut.io.starts(1).valid #= true
+      dut.clockDomain.waitSampling()
+      dut.io.starts(1).valid #= false
+      dut.clockDomain.waitSampling(3)
+      dut.clockDomain.assertReset()
+      sleep(25)
+      dut.clockDomain.deassertReset()
+      dut.clockDomain.waitSampling(2)
+      sleep(1)
+      assert(!dut.io.results(0).valid.toBoolean && !dut.io.results(1).valid.toBoolean)
+      assert(dut.io.searchCycles(0).toLong == 0 && dut.io.searchCycles(1).toLong == 0)
+      dut.io.starts(0).payload.routeValid #= 0
+      dut.io.starts(0).valid #= true
+      dut.io.results(0).ready #= false
+      sleep(1)
+      assert(dut.io.starts(0).ready.toBoolean)
+      dut.clockDomain.waitSampling()
+      dut.io.starts(0).valid #= false
+      dut.clockDomain.waitSampling(5)
+      sleep(1)
+      assert(dut.io.results(0).valid.toBoolean && dut.io.results(0).payload.routable.toBoolean)
+      assert(!dut.io.results(1).valid.toBoolean)
+    }
+  }
+
   test("paper-width solver generates full controls with variable latency") {
     val paperCfg = TrapezoidConfig.paper.copy(dataWidth = 8, peRows = 1)
     simConfig.compile(new RoutedBenes(paperCfg)).doSim { dut =>

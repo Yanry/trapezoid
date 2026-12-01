@@ -552,6 +552,43 @@ class BenesRouteControlGenerator(cfg: TrapezoidConfig)
   io.backtrackCount := solver.io.backtrackCount
 }
 
+/** A-priority arbitration; the solver captures metadata on each accepted request. */
+class OperandSharedBenesRouteControlGenerator(cfg: TrapezoidConfig) extends Component {
+  val io = new Bundle {
+    val starts = Vec(slave(Stream(BenesRouteMetadata(cfg))), 2)
+    val results = Vec(master(Stream(BenesRouteControlResult(cfg))), 2)
+    val searchCycles = out Vec(UInt(32 bits), 2)
+    val backtrackCount = out Vec(UInt(32 bits), 2)
+  }
+  val solver = new BenesRouteControlGenerator(cfg)
+  val ownerIsB = RegInit(False)
+  val selectB = !io.starts(0).valid && io.starts(1).valid
+  solver.io.start.valid := io.starts(0).valid || io.starts(1).valid
+  solver.io.start.payload := Mux(selectB, io.starts(1).payload, io.starts(0).payload)
+  io.starts(0).ready := solver.io.start.ready && !selectB
+  io.starts(1).ready := solver.io.start.ready && selectB
+  when(solver.io.start.fire) { ownerIsB := selectB }
+  solver.io.result.ready := Mux(ownerIsB, io.results(1).ready, io.results(0).ready)
+
+  // Both cumulative solver counters advance by at most one per cycle.
+  // Their LSB transitions avoid duplicating wide subtractors in the arbiter.
+  val previousCycleBit = RegNext(solver.io.searchCycles(0)) init False
+  val previousBacktrackBit = RegNext(solver.io.backtrackCount(0)) init False
+  val cycleTick = solver.io.searchCycles(0) ^ previousCycleBit
+  val backtrackTick = solver.io.backtrackCount(0) ^ previousBacktrackBit
+  for (side <- 0 until 2) {
+    val ownsResult = ownerIsB === Bool(side == 1)
+    io.results(side).valid := solver.io.result.valid && ownsResult
+    io.results(side).payload := solver.io.result.payload
+    val cycles = Reg(UInt(32 bits)) init 0
+    val backtracks = Reg(UInt(32 bits)) init 0
+    when(ownsResult && cycleTick) { cycles := cycles + 1 }
+    when(ownsResult && backtrackTick) { backtracks := backtracks + 1 }
+    io.searchCycles(side) := cycles
+    io.backtrackCount(side) := backtracks
+  }
+}
+
 class BenesRouteControlBlackBox(cfg: TrapezoidConfig) extends BlackBox {
   require(cfg.distributionWidth == cfg.macLanes && cfg.macLanes >= 2)
 

@@ -223,12 +223,40 @@ class TrapezoidPERow(cfg: TrapezoidConfig)
 
   // Stage 1: the MFIU/shift equivalent distributes operands to fixed lanes.
   val mfiu = new MultiFiberIntersection(cfg)
-  val aBenesControls: BenesRouteControlGenerator =
-    if (cfg.macLanes > 16) new PipelinedBenesRouteControlGenerator(cfg)
-    else new BenesRouteControlGenerator(cfg)
-  val bBenesControls: BenesRouteControlGenerator =
-    if (cfg.macLanes > 16) new PipelinedBenesRouteControlGenerator(cfg)
-    else new BenesRouteControlGenerator(cfg)
+  val aControlStart = Stream(BenesRouteMetadata(cfg))
+  val bControlStart = Stream(BenesRouteMetadata(cfg))
+  val aControlResult = Stream(BenesRouteControlResult(cfg))
+  val bControlResult = Stream(BenesRouteControlResult(cfg))
+  val aSearchCycles = UInt(32 bits)
+  val bSearchCycles = UInt(32 bits)
+  val aBacktracks = UInt(32 bits)
+  val bBacktracks = UInt(32 bits)
+  if (cfg.macLanes == 16) {
+    val sharedControls = new OperandSharedBenesRouteControlGenerator(cfg)
+    sharedControls.io.starts(0) << aControlStart
+    sharedControls.io.starts(1) << bControlStart
+    aControlResult << sharedControls.io.results(0)
+    bControlResult << sharedControls.io.results(1)
+    aSearchCycles := sharedControls.io.searchCycles(0)
+    bSearchCycles := sharedControls.io.searchCycles(1)
+    aBacktracks := sharedControls.io.backtrackCount(0)
+    bBacktracks := sharedControls.io.backtrackCount(1)
+  } else {
+    val aControls: BenesRouteControlGenerator =
+      if (cfg.macLanes > 16) new PipelinedBenesRouteControlGenerator(cfg)
+      else new BenesRouteControlGenerator(cfg)
+    val bControls: BenesRouteControlGenerator =
+      if (cfg.macLanes > 16) new PipelinedBenesRouteControlGenerator(cfg)
+      else new BenesRouteControlGenerator(cfg)
+    aControls.io.start << aControlStart
+    bControls.io.start << bControlStart
+    aControlResult << aControls.io.result
+    bControlResult << bControls.io.result
+    aSearchCycles := aControls.io.searchCycles
+    bSearchCycles := bControls.io.searchCycles
+    aBacktracks := aControls.io.backtrackCount
+    bBacktracks := bControls.io.backtrackCount
+  }
   val aFastControls = new RestrictedBenesRouteControlGenerator(cfg)
   val bFastControls = new RestrictedBenesRouteControlGenerator(cfg)
   val aBenesFabric = new BenesDistributionFabric(cfg)
@@ -308,12 +336,12 @@ class TrapezoidPERow(cfg: TrapezoidConfig)
     bBenesFabric.io.sources(lane)(cfg.dataWidth downto 1) :=
       mfiu.io.bSources(lane).asBits
   }
-  aBenesControls.io.start.payload.routeValid := currentMetadata.routeValid
-  aBenesControls.io.start.payload.sourceIndices := currentMetadata.aSourceIndices
-  bBenesControls.io.start.payload.routeValid := currentMetadata.routeValid
-  bBenesControls.io.start.payload.sourceIndices := currentMetadata.bSourceIndices
-  aFastControls.io.metadata := aBenesControls.io.start.payload
-  bFastControls.io.metadata := bBenesControls.io.start.payload
+  aControlStart.payload.routeValid := currentMetadata.routeValid
+  aControlStart.payload.sourceIndices := currentMetadata.aSourceIndices
+  bControlStart.payload.routeValid := currentMetadata.routeValid
+  bControlStart.payload.sourceIndices := currentMetadata.bSourceIndices
+  aFastControls.io.metadata := aControlStart.payload
+  bFastControls.io.metadata := bControlStart.payload
   val aFastRoute = aFastControls.io.supported
   val bFastRoute = bFastControls.io.supported
   val aCacheHits = Bits(controlCacheEntries bits)
@@ -337,18 +365,18 @@ class TrapezoidPERow(cfg: TrapezoidConfig)
   val aCacheHitIndex = OHToUInt(OHMasking.first(aCacheHits))
   val bCacheHitIndex = OHToUInt(OHMasking.first(bCacheHits))
   val requestNeeded = inputStage.valid && sparseRouteNeedsControl
-  aBenesControls.io.start.valid := requestNeeded && !aFastRoute && !aCacheHit && !aSent
-  bBenesControls.io.start.valid := requestNeeded && !bFastRoute && !bCacheHit && !bSent
-  aBenesControls.io.result.ready := !aResultValid
-  bBenesControls.io.result.ready := !bResultValid
-  when(aBenesControls.io.start.fire) { aSent := True }
-  when(bBenesControls.io.start.fire) { bSent := True }
-  when(aBenesControls.io.result.fire) {
-    aResult := aBenesControls.io.result.payload
+  aControlStart.valid := requestNeeded && !aFastRoute && !aCacheHit && !aSent
+  bControlStart.valid := requestNeeded && !bFastRoute && !bCacheHit && !bSent
+  aControlResult.ready := !aResultValid
+  bControlResult.ready := !bResultValid
+  when(aControlStart.fire) { aSent := True }
+  when(bControlStart.fire) { bSent := True }
+  when(aControlResult.fire) {
+    aResult := aControlResult.payload
     aResultValid := True
   }
-  when(bBenesControls.io.result.fire) {
-    bResult := bBenesControls.io.result.payload
+  when(bControlResult.fire) {
+    bResult := bControlResult.payload
     bResultValid := True
   }
   val aControlsAvailable = aFastRoute || aCacheHit || aResultValid
@@ -482,12 +510,12 @@ class TrapezoidPERow(cfg: TrapezoidConfig)
       for (entry <- 0 until controlCacheEntries) {
         when(aCacheReplace === entry && !aFastRoute && !aCacheHit && aResultValid) {
           aCacheValid(entry) := True
-          aCacheMetadata(entry) := aBenesControls.io.start.payload
+          aCacheMetadata(entry) := aControlStart.payload
           aCacheControls(entry) := aResult.controls
         }
         when(bCacheReplace === entry && !bFastRoute && !bCacheHit && bResultValid) {
           bCacheValid(entry) := True
-          bCacheMetadata(entry) := bBenesControls.io.start.payload
+          bCacheMetadata(entry) := bControlStart.payload
           bCacheControls(entry) := bResult.controls
         }
       }
@@ -740,8 +768,8 @@ class TrapezoidPERow(cfg: TrapezoidConfig)
     when(aCacheHit && !aFastRoute) { aCacheHitCounter := aCacheHitCounter + 1 }
     when(bCacheHit && !bFastRoute) { bCacheHitCounter := bCacheHitCounter + 1 }
   }
-  when(aBenesControls.io.start.fire) { aSearchCounter := aSearchCounter + 1 }
-  when(bBenesControls.io.start.fire) { bSearchCounter := bSearchCounter + 1 }
+  when(aControlStart.fire) { aSearchCounter := aSearchCounter + 1 }
+  when(bControlStart.fire) { bSearchCounter := bSearchCounter + 1 }
   io.benesPerformance.commands := benesCommandCounter
   io.benesPerformance.aCacheHits := aCacheHitCounter
   io.benesPerformance.bCacheHits := bCacheHitCounter
@@ -750,8 +778,8 @@ class TrapezoidPERow(cfg: TrapezoidConfig)
   io.benesPerformance.aSearches := aSearchCounter
   io.benesPerformance.bSearches := bSearchCounter
   io.benesPerformance.prepareCycles := controlPrepareCycleCounter
-  io.benesPerformance.aSearchCycles := aBenesControls.io.searchCycles
-  io.benesPerformance.bSearchCycles := bBenesControls.io.searchCycles
-  io.benesPerformance.aBacktracks := aBenesControls.io.backtrackCount
-  io.benesPerformance.bBacktracks := bBenesControls.io.backtrackCount
+  io.benesPerformance.aSearchCycles := aSearchCycles
+  io.benesPerformance.bSearchCycles := bSearchCycles
+  io.benesPerformance.aBacktracks := aBacktracks
+  io.benesPerformance.bBacktracks := bBacktracks
 }

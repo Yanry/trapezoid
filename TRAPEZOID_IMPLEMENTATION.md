@@ -202,6 +202,36 @@ PE row 用 `aSent/bSent` 分别防止重复发射，用 `aResultValid/bResultVal
 
 `BenesPerformanceCounters` 通过 PE row、`ModeSharedTileController` 和 Unified 顶层公开：每侧 fast route、cache hit、search 次数、search cycle、backtrack 次数，以及 route command 和 prepare cycle。search cycle 仅统计 solver 执行，不包含输出响应等待；backtrack 包括快速方向试探失败后恢复完整搜索，以及分量翻转重试。每个成功的非空 route command，在每侧只计入 fast/cache/search 中的一类。`EndToEndCycleSimulation` 输出每个 workload 的计数增量，并跨 PE row 求和；这些 occupancy 总量会包含并行 row 的重叠时间，不能直接相加得到顶层端到端周期。mode-specialized、非 Unified 的顶层暂不提供这组统计，benchmark 不打印其零占位。
 
+2026-12-01 的 small 面积优化分两步验证了单求解器 RTL，再接入共享求解器：
+
+1. `LANES=16` 的 `width/subnetWidth/subnetControlWidth` 改为 `case(depth)` 的常量布局，depth 0/1/2 分别使用 16/8/4 路子网；非法 depth 被拒绝。运行时 lane/source 索引保留完整 4 bit，width 保留表示 16 的 5 bit，控制字地址使用 7 bit；未将递归子网的源索引提前截断，`invalidSource` 仍检查原宽度。
+2. 子网以 3-bit heap node ID 标识；112-bit `workingControls` 拆为 10 个互不重叠的常量寄存器切片，每片只有一个写入过程。普通首末级控制、四路基础求解、祖先广播、上下子网返回和回溯重写均使用固定切片，不再对 small 的完整控制字计算动态写地址或做 `frameBase` 宽移位。网络控制位次序与旧版一致。
+3. `TrapezoidPERow` 在 16 MAC 时实例化一个 `OperandSharedBenesRouteControlGenerator`，A/B 独立快路径、4-entry cache、`aSent/bSent` 和结果寄存器仍保留；两个冷请求采用 A 优先仲裁，握手时由 solver 锁存 metadata 并保存 owner。PE 输入 FIFO 的当前命令在两侧控制就绪前保持不动。owner 将输出及搜索/回溯计数归属到正确一侧，输出反压期间不改变 owner。每条命令每侧最多发一次通用请求，因此 PE 集成路径不会因 A 优先而饿死 B。
+
+| small 子网 node | width | 全子网控制字起点 | first / last 或基础控制切片 |
+| --- | ---: | ---: | --- |
+| 0 | 16 | 0 | `[15:0]` / `[111:96]` |
+| 1 | 8 | 16 | `[23:16]` / `[55:48]` |
+| 2 | 8 | 56 | `[63:56]` / `[95:88]` |
+| 3 | 4 | 24 | `[35:24]` |
+| 4 | 4 | 36 | `[47:36]` |
+| 5 | 4 | 64 | `[75:64]` |
+| 6 | 4 | 76 | `[87:76]` |
+
+四行 small 统一顶层的通用求解器由 8 个减少到 4 个，A/B 数据 fabric 仍各 4 个。32/128-lane 配置继续使用独立 A/B 求解器。完整 `componentFlip`、`savedLowerSources`、`RETRY_ORIENTATION` 和失败返回均保留；本次没有把 `firstControls` 的并行扫描或 `base_four` 的 16 候选检查串行化。单求解器的常量布局/固定切片改动没有增加状态；用优化前双 DUT 对照运行的 1024 条请求逐周期比较了 ready/valid、完整控制字、routable、搜索周期和回溯计数，全部一致。这是仿真对照，不是穷尽形式等价证明。共享之后，A/B 同时冷未命中的命令从并行求解改为串行，因此端到端周期可能增加，不能把移除四份实例直接表述为整体性能提升或已经节约 3.2 万 LUT。
+
+单求解器 Vivado 综合入口为 `scripts/synth-benes-small.tcl`，默认 part 为 U250 的 `xcu250-figd2104-2L-e`，可通过环境变量改为实际 Zynq 器件。同一版本 Vivado、part、时钟约束下分别指定旧/新 RTL：
+
+```bash
+git show d28a8bf:src/main/resources/rtl/TrapezoidBenesRouteControl.sv > /tmp/benes-before.sv
+BENES_RTL=/tmp/benes-before.sv BENES_OUT=/tmp/benes-before \
+  vivado -mode batch -source scripts/synth-benes-small.tcl
+BENES_OUT=/tmp/benes-after \
+  vivado -mode batch -source scripts/synth-benes-small.tcl
+```
+
+脚本生成单个 16-lane solver 的 utilization、hierarchy、timing、checkpoint 和输入记录；`BENES_PART`、`BENES_CLOCK_NS` 可覆盖器件和周期。整体四行共享收益还需重新综合 `generated-unified-small` 中全部依赖 RTL 并对照层级报告。当前环境没有 Vivado，已做 Tcl 流程静态检查，但没有本轮 LUT/FF/DSP 或时序实测值；用户提供的 64,156 LUT 是优化前外部综合数据，不是本轮测量。拿到单求解器和整机报告后，再决定是否将组合扫描逐周期化。
+
 回归入口为 `sbt -batch 'testOnly trapezoid.BenesDistributionFabricSpec trapezoid.TrapezoidPERowSpec'`。覆盖四路所有 mapping/valid mask、所有未溢出的 small MFIU mask、16 路回溯反例、不可路由响应及恢复、随机 permutation/由真实 switch controls 构造的 multicast、响应背压、求解中复位、128 路完整 fabric，以及 PE 命令/tag/operand 对齐和单侧失败注入。另验证 16/128 路广播和 masked-spread 快路径的真实 fabric 输出，16/32-lane PE 的单侧搜索、warm cache、短前缀复用及 endOfTile 失效。定向 MFIU 反例为 `A masks=[224,206,18,34]`、`B masks=[160,33,198,1]`，8-wide fiber、16 MAC、14 个有效乘法，最终应产生 9 个坐标结果。Vivado 综合、时序、面积和功耗尚需目标平台工具验证。
 
 ### 4.5 Reduction tree 和 MRN
@@ -393,7 +423,7 @@ descriptor accepted
 
 ## 7. 两个 RTL 周期测试
 
-版本说明：2026-11-25 至 11-26 已替换通用 Benes 求解器并调整 PE row 控制等待逻辑。7.1 已于 2026-11-26 重新运行；7.2 仍保留 2026-11-10 的历史基线，尤其其中 TrIP 的 cold-route 周期不能直接代表新实现。计时边界和测试入口不变。
+版本说明：2026-11-25 至 11-26 已替换通用 Benes 求解器并调整 PE row 控制等待逻辑；2026-12-01 又完成 small 固定控制切片与每行 A/B 共享求解器。7.1 同时列出 11-26 基线和 12-01 当前结果；7.2 仍保留 2026-11-10 的历史基线，尤其其中 TrIP 的 cold-route 周期不能直接代表新实现。计时边界和测试入口不变。
 
 ### 7.1 `EndToEndCycleSimulation`
 
@@ -488,6 +518,23 @@ sbt -batch 'testOnly trapezoid.BenesDistributionFabricSpec -- -z sixteen'
 2026-11-26 完成本次数值修复后的验证：`TrIpRouteRetrySpec`、`TrIpTileControllerSpec`、`TrIpMatrixControllerSpec`、`TrIpCachedMatrixSystemSpec`、`UnifiedEndToEndSystemSpec` 共 13 个测试，以及 1 个定向 16-lane solver 测试全部通过。随后重新运行 `--scale=small --samples=1` 的全部 24 个端到端 case，所有结果、写数量和 checksum 通过，周期与上表逐项一致；例如 MS×MS 的 TrIP 仍为 1376 cycle。正常可路由批次没有新增调度周期，真实失败批次则会实际支付求解、失败响应和拆批重发的额外周期。原有合成 benchmark 未触发本次反例，因此不能仅凭其周期表证明任意 multicast 输入的正确性；应同时运行上述定向测试。本轮未重跑 7.2，其历史测量不能用来估计本次失败重试的 paper-width 开销。
 
 修复后的四 mode 共享 small 顶层已重新生成到 `generated-unified-small/UnifiedEndToEndSystem.v`，同时更新同目录的 `TrapezoidSram.v`、`TrapezoidBenesRouteControl.sv`。三者一起通过 `verilator --lint-only -Wno-fatal --top-module UnifiedEndToEndSystem` 检查，无 error；仍有位宽截断/扩展、无符号比较和常量比较 warning，不能将其描述为零 warning 或已经通过 FPGA 时序验证。
+
+2026-12-01 当前 small 结果：采用 4.4 所述常量布局、固定控制字切片和每行 A/B 共享求解器，重新运行同一命令 `--scale=small --samples=1`。全部 24 个 case 的完整结果矩阵、写数量和跨 mode checksum 均通过，计时仍从 descriptor 接收到最终 C 写响应：
+
+| Category | DenseIp | TrIp | TrGt | TrGs |
+| --- | ---: | ---: | ---: | ---: |
+| HS x HS | 1072 | 730 | 419 | 350 |
+| HS x MS | 1093 | 751 | 461 | 350 |
+| HS x D | 1117 | 775 | 585 | 350 |
+| MS x MS | 1497 | 1468 | 2163 | 1918 |
+| MS x D | 1874 | 1766 | 3867 | 2422 |
+| D x D | 1874 | 1938 | 8103 | 7328 |
+
+相对 11-26 的双求解器基线，TrIP 的 MS×MS 增加 92 cycle（6.7%），MS×D 增加 104 cycle（6.3%），其余 case 逐项不变。MS×MS 的 A/B 通用请求仍为 14/14 次，搜索活动周期仍为 214/230；按行求和的 `prepareCycles` 从 376 增至 500。MS×D 的搜索周期仍为 259/306，`prepareCycles` 从 354 增至 613。变化来自共享资源的串行等待，单个求解过程没有增加搜索状态。不能将这些按行重叠的 occupancy 差值直接作为端到端周期差。该 sample 的 TrIP 仍快于 DenseIP，但这不是对所有输入的排序保证。
+
+本轮先后通过常量布局和固定切片两个阶段的全部 8 项 Beneš 回归，随后通过含新增共享仲裁测试的 9 项 Beneš 和 14 项 PE-row 回归。最终计数逻辑又单独验证了 owner 归属、反压和复位，并完成 `TrIpRouteRetrySpec`、`TrIpTileControllerSpec`、`UnifiedEndToEndSystemSpec` 的 10 项测试；真实无解 B 路由仍返回失败，经拆批后完整有符号矩阵得到 `C[6,0]=-14`。本次没有重新运行 7.2；32/128-lane 保留独立 A/B 求解器，不能用 small 新周期替换 paper 单行历史表。
+
+12-01 的部署文件已重新生成到 `generated-unified-small`，同目录 solver dependency 与源文件一致；最终完整顶层 Verilator lint 无 error，仍有类型宽度和常量比较 warning。Verilator 展开层级实际包含 4 个 `TrapezoidBenesRouteControl` 和 8 个 `BenesDistributionFabric`，验证了共享求解器没有替换或删除 A/B 数据交换网络。该层级实例数验证不能替代 LUT/FF/DSP 综合报告。
 
 ### 7.2 `PaperSinglePERowCycleSimulation`
 

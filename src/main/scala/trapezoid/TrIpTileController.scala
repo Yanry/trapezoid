@@ -679,21 +679,23 @@ class TrIpTileController(
 
   val selectedReadValid = Bool()
   val selectedReadData = Bits(cfg.accumulatorWidth bits)
-  selectedReadValid := False
-  selectedReadData := 0
-  for (pe <- 0 until cfg.peRows; bank <- 0 until cfg.localBanks) {
-    when(outputPe === pe && outputBank === bank) {
-      selectedReadValid := localBufferBuses(pe).readResponses(bank).valid
-      for (word <- 0 until cfg.localWordsPerBank) {
-        val high = (word + 1) * cfg.accumulatorWidth - 1
-        val low = word * cfg.accumulatorWidth
-        when(outputWord === word) {
-          selectedReadData := localBufferBuses(pe).readResponses(bank)
-            .payload(high downto low)
-        }
-      }
-    }
-  }
+  // Equality to distinct indices is one-hot-or-zero; decode once per selector.
+  val readPortSelect = (for (pe <- 0 until cfg.peRows;
+                            bank <- 0 until cfg.localBanks)
+    yield outputPe === pe && outputBank === bank).toIndexedSeq
+  val readPorts = (for (pe <- 0 until cfg.peRows;
+                       bank <- 0 until cfg.localBanks)
+    yield localBufferBuses(pe).readResponses(bank)).toSeq
+  val selectedReadLine = MuxOH(readPortSelect, readPorts.map(_.payload))
+  selectedReadValid := (readPortSelect.zip(readPorts).map {
+    case (selected, port) => selected && port.valid
+  }).reduce(_ || _)
+  selectedReadData := MuxOH(
+    (0 until cfg.localWordsPerBank).map(word => outputWord === word),
+    (0 until cfg.localWordsPerBank).map { word =>
+      selectedReadLine((word + 1) * cfg.accumulatorWidth - 1 downto
+        word * cfg.accumulatorWidth)
+    })
 
   io.result.valid := state === TrIpTileState.Output
   io.result.payload := outputReg

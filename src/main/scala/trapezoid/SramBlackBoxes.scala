@@ -2,12 +2,13 @@ package trapezoid
 
 import spinal.core._
 
-class TrapezoidSyncSram(width: Int, depth: Int) extends BlackBox {
+class TrapezoidSyncSram(width: Int, depth: Int, ramStyle: String = "auto") extends BlackBox {
   private val addressWidth = math.max(1, log2Up(depth))
 
   addGeneric("WIDTH", width)
   addGeneric("DEPTH", depth)
   addGeneric("ADDR_WIDTH", addressWidth)
+  addGeneric("RAM_STYLE", ramStyle)
   setDefinitionName("TrapezoidSyncSram")
 
   val io = new Bundle {

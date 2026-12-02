@@ -67,7 +67,7 @@ class BankedReadCache(cacheCfg: CacheConfig) extends Component {
   val validBits = Vec((0 until cacheCfg.bankCount).map(_ =>
     Reg(Bits(validBitCount bits)) init 0))
   val dataMemories = Array.fill(cacheCfg.bankCount, cacheCfg.ways)(
-    new TrapezoidSyncSram(cacheCfg.lineWidth, cacheCfg.setsPerBank))
+    new TrapezoidSyncSram(cacheCfg.lineWidth, cacheCfg.setsPerBank, cacheCfg.dataRamStyle))
   val tagMemories = Array.fill(cacheCfg.bankCount, cacheCfg.ways)(
     new TrapezoidSyncSram(cacheCfg.tagWidth, cacheCfg.setsPerBank))
   val replacementMemories = Array.fill(cacheCfg.bankCount)(
@@ -93,7 +93,7 @@ class BankedReadCache(cacheCfg: CacheConfig) extends Component {
       Reg(UInt(cacheCfg.wayIndexWidth bits)) init 0)))
   val mshrData = Array.fill(cacheCfg.bankCount)(
     Vec((0 until cacheCfg.mshrsPerBank).map(_ =>
-      Reg(Bits(cacheCfg.lineWidth bits)) init 0)))
+      Reg(Bits(cacheCfg.lineWidth bits)))))
   val mshrWasHit = Array.fill(cacheCfg.bankCount)(
     Vec((0 until cacheCfg.mshrsPerBank).map(_ => RegInit(False))))
   val mshrError = Array.fill(cacheCfg.bankCount)(
@@ -116,8 +116,6 @@ class BankedReadCache(cacheCfg: CacheConfig) extends Component {
     responseQueues(client).io.flush := io.clear
     requestOrder(client).io.push.valid := False
     requestOrder(client).io.push.payload := io.requests(client).payload.requestId
-    responseQueues(client).io.push.valid := False
-    responseQueues(client).io.push.payload := CacheReadResponse(cacheCfg).getZero
     io.responses(client) <> responseQueues(client).io.pop
     io.clientOutstanding(client) := outstandingCounts(client) =/= 0
   }
@@ -137,6 +135,7 @@ class BankedReadCache(cacheCfg: CacheConfig) extends Component {
 
   val bankAccepts = Vec(Bool(), cacheCfg.bankCount)
   val selectedClients = Vec(UInt(cacheCfg.clientIndexWidth bits), cacheCfg.bankCount)
+  val selectedClientOH = Vec(Bits(cacheCfg.clientCount bits), cacheCfg.bankCount)
   for (bank <- 0 until cacheCfg.bankCount) {
     var earlierEligible: Bool = False
     val choices = Vec(Bool(), cacheCfg.clientCount)
@@ -150,16 +149,15 @@ class BankedReadCache(cacheCfg: CacheConfig) extends Component {
     }
     bankAccepts(bank) := choices.asBits.orR && freeMshrFound(bank) &&
       bankStates(bank) === CacheBankState.Idle
-    selectedClients(bank) := 0
-    for (client <- 0 until cacheCfg.clientCount) {
-      when(choices(client)) { selectedClients(bank) := client }
-    }
+    // eligible && !earlierEligible is one-hot-or-zero and retains low priority.
+    selectedClientOH(bank) := choices.asBits
+    selectedClients(bank) := OHToUInt(choices).resized
   }
 
   for (client <- 0 until cacheCfg.clientCount) {
     io.requests(client).ready := False
     for (bank <- 0 until cacheCfg.bankCount) {
-      when(bankAccepts(bank) && selectedClients(bank) === client) {
+      when(bankAccepts(bank) && selectedClientOH(bank)(client)) {
         io.requests(client).ready := !io.clear
       }
     }
@@ -224,12 +222,8 @@ class BankedReadCache(cacheCfg: CacheConfig) extends Component {
 
   for (bank <- 0 until cacheCfg.bankCount) {
     val selectedRequest = CacheReadRequest(cacheCfg)
-    selectedRequest := CacheReadRequest(cacheCfg).getZero
-    for (client <- 0 until cacheCfg.clientCount) {
-      when(selectedClients(bank) === client) {
-        selectedRequest := io.requests(client).payload
-      }
-    }
+    selectedRequest.assignFromBits(MuxOH(selectedClientOH(bank),
+      io.requests.map(_.payload.asBits)))
     val accept = bankAccepts(bank) && !io.clear
     val requestSet = setOf(selectedRequest.address)
     for (way <- 0 until cacheCfg.ways) {
@@ -355,7 +349,7 @@ class BankedReadCache(cacheCfg: CacheConfig) extends Component {
   for (bank <- 0 until cacheCfg.bankCount) {
     when(bankAccepts(bank) && !io.clear) {
       for (client <- 0 until cacheCfg.clientCount) {
-        when(selectedClients(bank) === client) {
+        when(selectedClientOH(bank)(client)) {
           acceptedByClient(client) := True
           requestOrder(client).io.push.valid := True
           requestOrder(client).io.push.payload := io.requests(client).payload.requestId
@@ -366,6 +360,16 @@ class BankedReadCache(cacheCfg: CacheConfig) extends Component {
 
   for (client <- 0 until cacheCfg.clientCount) {
     var earlierResponse: Bool = False
+    val choices = Bits(cacheCfg.bankCount * cacheCfg.mshrsPerBank bits)
+    val payloads = for (bank <- 0 until cacheCfg.bankCount;
+                        slot <- 0 until cacheCfg.mshrsPerBank) yield {
+      val payload = CacheReadResponse(cacheCfg)
+      payload.requestId := mshrRequestId(bank)(slot)
+      payload.data := mshrData(bank)(slot)
+      payload.wasHit := mshrWasHit(bank)(slot)
+      payload.error := mshrError(bank)(slot)
+      payload.asBits
+    }
     for (bank <- 0 until cacheCfg.bankCount; slot <- 0 until cacheCfg.mshrsPerBank) {
       val eligible = !io.clear &&
         mshrStates(bank)(slot) === CacheMshrState.Respond &&
@@ -373,17 +377,15 @@ class BankedReadCache(cacheCfg: CacheConfig) extends Component {
         requestOrder(client).io.pop.payload === mshrRequestId(bank)(slot)
       val selected = eligible && !earlierResponse
       earlierResponse = earlierResponse || eligible
+      choices(bank * cacheCfg.mshrsPerBank + slot) := selected
       when(selected) {
-        responseQueues(client).io.push.valid := True
-        responseQueues(client).io.push.payload.requestId := mshrRequestId(bank)(slot)
-        responseQueues(client).io.push.payload.data := mshrData(bank)(slot)
-        responseQueues(client).io.push.payload.wasHit := mshrWasHit(bank)(slot)
-        responseQueues(client).io.push.payload.error := mshrError(bank)(slot)
         when(responseQueues(client).io.push.fire) {
           mshrStates(bank)(slot) := CacheMshrState.Free
         }
       }
     }
+    responseQueues(client).io.push.valid := choices.orR
+    responseQueues(client).io.push.payload.assignFromBits(MuxOH(choices, payloads))
     requestOrder(client).io.pop.ready := responseQueues(client).io.push.fire
     switch(acceptedByClient(client) ## io.responses(client).fire) {
       is(B"10") { outstandingCounts(client) := outstandingCounts(client) + 1 }

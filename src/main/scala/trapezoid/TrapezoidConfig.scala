@@ -21,7 +21,8 @@ case class TrapezoidConfig(
     localBanks: Int = 4,
     localWordsPerBank: Int = 4,
     localDepthPerBank: Int = 128,
-    responseFifoDepth: Int = 2
+    responseFifoDepth: Int = 2,
+    preferDspMultipliers: Boolean = false
 ) {
   require(dataWidth > 0)
   require(fiberWidth >= 2)
@@ -175,9 +176,11 @@ case class CacheConfig(
     ways: Int = 1,
     maxOutstandingPerClient: Int = 4,
     mshrsPerBank: Int = 2,
-    refillChannelCount: Int = 1
+    refillChannelCount: Int = 1,
+    dataRamStyle: String = "auto"
 ) {
   require(wordWidth > 0 && wordsPerLine > 0)
+  require(Set("auto", "block", "distributed", "registers", "ultra").contains(dataRamStyle))
   require(addressWidth > 0 && requestIdWidth > 0)
   require(bankCount > 0 && (bankCount & (bankCount - 1)) == 0,
     "cache bankCount must be a power of two")

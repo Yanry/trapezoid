@@ -2,6 +2,8 @@
 
 本文档说明当前工程如何对应 Trapezoid 论文中的计算阵列，以及当前 RTL 仿真可以证明什么、不能证明什么。文档中的“周期”均指仿真时钟周期，不等同于论文图表中的归一化性能数字。
 
+2026-12-02 当前工作以 `d28a8bf`（v0.92）为基线，位于 `optimize/v0.92-area` 分支；原 v0.94 保留在 `main`，未改写历史。每行恢复 A/B 两个并行 Beneš 求解器，保留 v0.94 单个求解器内部的常量布局、固定切片和四路简化，没有恢复共享求解器的串行等待。以下历史测试表仍注明各自测量日期；本轮保持周期的面积优化、验证边界和 FPGA 综合入口见 9.2。
+
 ## 1. 实现范围和术语
 
 当前工程包含两层：
@@ -141,6 +143,8 @@ descriptor FIFO
 
 paper-width command 约 43 Kbit，SpinalHDL 1.7 无法把它压成一个超宽 FIFO RAM word，因此 descriptor FIFO 使用两个串联的 elastic register stage；较小配置继续使用 `StreamFifoLowLatency`。当前 descriptor 在 A/B 路由准备期间保持在 FIFO 头部；两路求解器在各自请求握手时锁存 metadata，PE row 用独立的 sent/result-valid 状态和结果寄存器保存两路控制字。通用路径不再使用旧的 metadata FIFO 和两路 2-entry control FIFO。
 
+12-02 的较小配置使用 `PERowCommandFifo`：公共头独立保留，TrIP/Gustavson operand 用 mode 标识复用同一段 Bits。small 为 `7+max(324,516)=523` bit，旧记录为 847 bit；FIFO 仍深 4、latency 1、异步读，没有在打包/解包处加寄存器。两种 operand 视图在出口组合解包，当前 mode 不使用的视图不应被消费者观察；双 FIFO 与完整 PE 对照测试专门给未使用分支填入随机数据。paper 的两级宽寄存入口保持原样。
+
 输入命令通过 `valid/ready` 进入，输出通过 `valid/ready` 返回。响应包括结果坐标、累加值、结果数量、effectual MAC 数、动态列数和 overflow 状态。
 
 `DenseIp` 且输入恰好是一个完整 A fiber 和一个完整 B fiber 时走固定 lane 的 dense fast path；其它情况走稀疏 TrIP 路径。动态 B-column packing 已移到 `TrIpTileController`：每个活动 PE row 先独立计算可容纳的 B-column prefix，array scheduler 再取所有活动 row 的最小值，也就是由最大 effectual-MAC row 决定本轮全局列数。PE row 不再自行改变 array-level packing 决策。`TrGt`、`TrGs` 使用相同乘法阵列，但采用不同的 A/B 驻留和跨命令 merge 方式。
@@ -174,11 +178,11 @@ PE row 中有独立的 A、B 两个 `OperandDistributionNetwork`。MFIU 输出�
 
 TrIP 主路径保留独立的 A/B `BenesDistributionFabric`，其物理连线、每个输出独立选择的 multicast 能力和控制字位序没有变化。MFIU 输出 `routeValid + sourceIndex` metadata。small 和 paper-width 的通用路径使用支持回溯的多周期 `BenesRouteControlGenerator`；`PipelinedBenesRouteControlGenerator` 仅保留为宽配置的兼容模块名，不代表固定深度、II=1 的通用 solver。2026-11-26 的性能优化将组合式 `RestrictedBenesRouteControlGenerator` 接入所有宽度：A/B 各自识别广播或 spread pattern，各自选择快路径、控制缓存或通用求解器，不再要求两侧同时属于同一种路径。快路径直接生成驱动真实 Beneš fabric 的控制字；它没有以选择树代替数据网络。旧 `PipelinedRestrictedBenesRouteControlGenerator` 保留供独立流水接口测试，PE row 不再为识别出的规则路由支付其 token pipeline 延迟。
 
-通用控制 RTL 位于 `src/main/resources/rtl/TrapezoidBenesRouteControl.sv`，不再包含运行时递归 task。状态机使用 `log2(macLanes)` 层寄存器栈，按深度优先顺序处理上、下子网：`INITIALIZE -> COLOR_GRAPH -> BUILD_CHILDREN -> PUSH_LOWER -> RETURN_SUCCESS`。每个 frame 保存 valid/source、控制字基址、base color、component ID/count、component flip、下子网请求及返回阶段。图边仍表示 output pair 的不同源冲突和 input pair 两侧源的冲突；染色过程中发现奇环会返回父 frame。
+通用控制 RTL 位于 `src/main/resources/rtl/TrapezoidBenesRouteControl.sv`，不再包含运行时递归 task。状态机使用 `log2(macLanes)` 层寄存器栈，按深度优先顺序处理上、下子网：`INITIALIZE -> COLOR_GRAPH -> BUILD_CHILDREN -> PUSH_LOWER -> RETURN_SUCCESS`。每个 frame 保存 valid/source、控制字位置（16-lane 用 3-bit node ID，其他宽度用基址）、base color、component ID/count、component flip、下子网请求及返回阶段。16-lane 的宽度/控制布局按 depth 常量选择，写入固定切片，避免动态控制字位置和全字宽移位。图边仍表示 output pair 的不同源冲突和 input pair 两侧源的冲突；染色过程中发现奇环会返回父 frame。
 
 每次完整搜索以 `actualColor = baseColor XOR componentFlip[componentId]` 生成上下子网。固定第一个连通分量不翻转，枚举其余分量的方向；任意子网失败时进入 `RETRY_ORIENTATION`，只有当前 frame 的所有方向都失败，才向父 frame 返回失败。全局控制字按各 frame 的固定基址写入，成功的上子网控制在下子网求解期间保留。16 路布局仍为 `[15:0] first / [55:16] upper / [95:56] lower / [111:96] last`；128 路仍输出 13 级 fabric 的完整控制字。
 
-通用求解器还做了四项与数据类别无关的优化：空子网直接返回，其未使用的控制位不影响任何有效输出；4 路子网用固定 16 种颜色检查构造三层 switch 控制，不继续入栈，四路全部 mapping/valid mask 由穷举 RTL 测试覆盖；较大子网若只请求同一个源，直接生成广播控制，并只覆盖该子网控制区域；对于不超过 16 lane 的 solver，先检查按输出奇偶分配上下子网的方向是否满足本级冲突约束，合法则直接尝试子网，子网失败后重新进行完整分量染色和方向枚举。播种新分量时同时展开种子的一跳邻居，减少一个遍历周期。以上快路径均没有把失败当成无解，也没有取消回溯；较大 solver 的通用图遍历仍按状态机执行。
+通用求解器还做了四项与数据类别无关的优化：空子网直接返回，其未使用的控制位不影响任何有效输出；4 路子网共享 6 条冲突边检查 8 个候选颜色，按原来的最小合法颜色策略选择，再只译码一次三层 switch 控制，不继续入栈，四路全部 mapping/valid mask 由穷举 RTL 测试覆盖；较大子网若只请求同一个源，直接生成广播控制，并只覆盖该子网控制区域；对于不超过 16 lane 的 solver，先检查按输出奇偶分配上下子网的方向是否满足本级冲突约束，合法则直接尝试子网，子网失败后重新进行完整分量染色和方向枚举。播种新分量时同时展开种子的一跳邻居，减少一个遍历周期。以上快路径均没有把失败当成无解，也没有取消回溯；较大 solver 的通用图遍历仍按状态机执行。
 
 `start.valid && start.ready` 锁存请求，求解期间不依赖外部输入继续保持。成功与确认无解都会产生一次 `result`；`result.valid && !result.ready` 时控制字和 routable 保持稳定。全 invalid 请求视为无约束、可路由。求解器不设置会把“尚未搜索完成”误报为“无解”的固定超时；最坏方向搜索可能随分量数指数增长，因此通用路径既不是固定 7 cycle，也不是 II=1。
 
@@ -220,6 +224,8 @@ PE row 在 MAC 后为不同 mode 组织结果：
 之后输入显式的 ready/valid `DualModeMrnTree`。当前空间路径已从 segmented Hillis-Steele prefix scan 改成 `N-1` 个 augmented-tree arithmetic node。第 `l` 级包含 `N / 2^(l+1)` 个节点；每个节点接收两个已压紧、按坐标有序的子树列表，只比较左列表 tail 与右列表 head。坐标相同就用该节点归约一次并删除重复 head；坐标不同则由 level 内路由拼接两个列表。各级节点数之和为 `N/2 + N/4 + ... + 1 = N-1`。默认 16-lane PE row 从旧 prefix scan 的 49 个空间 cell 降为 15 个；paper 128-lane PE row 从 769 个降为 127 个。
 
 2026-11-07 进一步删除了每个输出位置上的 `leftEntries(dynamicIndex)` / `rightEntries(dynamicIndex)` 宽选择树，以及用于寻找 left boundary 的局部平衡 tail selector。每条有效 subtree link 现在显式携带 `{count, head, tail}`；node 直接读取上一层左 child 的 `tail` 和右 child 的 `head`，归约后同步更新新的 head/tail metadata。metadata 接口不再在每一级都保留固定 `macLanes` 个槽位：入口为 `N` 条 link，第 0 级输出 `N/2`，之后依次为 `N/4 ... 1`，每一级的 `Vec` 长度恰好等于该级实际 subtree link 数。每个 arithmetic node 独立生成动态的 `leftCount`、`rightCount`、`reduceBoundary`、`rightShift` 和 `outputCount`。右 child 只经过固定距离为 `1,2,4,...` 的 level-local 2:1 switch stages，每级 switch 只读取 `rightShift` 的一个 bit；相等的 right head 在入口失效，其余 entries 被路由到 left list 之后。这样 boundary value/coordinate 沿规则 node-to-node link 逐级传递，不再从完整 child list 中重新搜索，也不再依赖综合器裁剪每一级无效的 metadata 槽位。
+
+12-02 仅精简可重建的 metadata：保留 head/tail 的坐标、值、destination bank/word；边界 valid 由 `count != 0` 产生，删掉未消费的边界 `segmentStart`，并让 control memory 直接使用 `reduction.mrnProfile`，不再寄存第二份 profile。count 按该 link 的实际 subtree capacity 编码，16-lane 的四级输出分别为 2/3/4/5 bit，入口每叶为 1 bit；求和前显式扩展，根节点仍能表示 0..16。没有关闭 programming port、改变 routeShift、删减 arithmetic node 或增加搜索 head/tail 的逻辑，四级 elastic register 和 temporal 仲裁不变。
 
 空间 node policy 也与数据比较分离。mapper/controller 选择的 `TrapezoidDataflow` 在 MRN 入口先转换成 `SpatialMrnProfile.IpReduction` 或 `OrderedMerge`，并作为 `mrnProfile` 随 `PERowReductionPayload` 穿过共享 MRN，而不是在树入口再次从 mode 猜测。每一级 `SpatialMrnControlMemory` 按 global node ID 为每个物理 node 保存两个 profile word，并输出独立的 `SpatialMrnNodeConfig`。配置字段现在包括 `mode`、`reduceOnEqual`、`checkOrdered`、`subtreeBase/subtreeLength`、`routeMode/routeShift` 和 `temporalEnable/temporalOwner`。`SpatialMrnControlWrite` 提供串行 programming port；该端口已经从 `DualModeMrnTree` 提升到 `TrapezoidPERow`、`ModeSharedTileController` 和 `UnifiedEndToEndSystem`，因此系统控制面可以按 `profile + level + node` 写入 layer 配置。
 
@@ -642,6 +648,81 @@ SYNTH_PROFILE=paper CLOCK_PERIOD_NS=2.0 \
 ```
 
 综合结果位于 `dc_output_unified/<profile>_dc_output/`，包括 timing、area、power、QoR、constraint 和 mapped netlist。脚本默认使用顶层端口 `clk`、`reset`，周期为 2 ns；当前容器没有 `dc_shell` 和目标工艺库，因此这里只能完成脚本静态检查，不能在本环境报告真实 PPA。
+
+## 9.2 v0.92 基线上的保持周期面积优化（2026-12-02）
+
+本轮针对实际代码中的冗余存储和已证明互斥的选择实施改动，不引入新状态、FIFO 延迟或额外流水级。用户提供的 routed 总 LUT 171618，以及 MRN 45877、PE 入口 FIFO 重建层次 24666、route FIFO 4056、cache 25841、TrGT prefetch 25139、共享 Beneš 7378，均作为外部热点定位依据。本地没有这些 routed DCP，也没有 Vivado，不能将这些层次数直接相加或作为回退到 v0.92 后的新面积基线。
+
+| 项目 | 已实现的改动 | 周期/功能约束 |
+| --- | --- | --- |
+| 命令 payload 复用 | `StoredPERowCommand` / `PERowCommandFifo`，small 847→523 bit | 深度 4、latency 1 不变，逐条保存 mode/tag/endOfTile |
+| one-hot 选择 | cache 复用 `eligible && !earlierEligible`，请求及响应宽数据改 `MuxOH`；TrIP local read 共享 bank/word 等值译码 | 保留低编号优先和全零默认，未把任意多选优先选择改成 OR |
+| 同步 data RAM | `TrapezoidSyncSram` 增加 `RAM_STYLE`，只对 small cache data 指定 `block` | 端口、读使能、一拍同步读、输出保持、同址读写返回旧值不变 |
+| MRN metadata | 删重复 profile、从 count 重建边界 valid、删未消费边界 segmentStart、按子树容量缩 count | 保留 head/tail、数值及坐标全宽、四级流水、逐 node 配置和 temporal 复用 |
+| payload 复位 | MSHR data、MRN control word 取消初始化 | MSHR state、FIFO 控制、programmedValid 等仍复位；使用前先写入，未编程 word 走默认 profile |
+| DSP 映射 | `preferDspMultipliers` 和生成器 `--dsp=true` 为乘积信号加入 `use_dsp=yes` | 仅可选映射提示，不增加 DSP 输入/输出寄存级；默认 false，净收益待综合 |
+| Beneš 并行与内部优化 | 每行 A/B 并行，同时保留 small 常量布局、3-bit node ID 固定切片写入、共享 6 条冲突边的 8 候选四路求解 | 保留完整回溯与真实数据交换网络，不增加求解状态，不使用 A/B 共享串行仲裁 |
+| 坐标/值截位 | 未应用 8→4、32→20 | 通用 PE 接受任意 8-bit tag、32-bit temporal partial，CSR 路径也未建立“每项最多 16 个乘积”的全接口契约，不能静默截断 |
+
+命令存储每条减少 324 bit（38.25%），四行深度 4 的原始存储位减少 5184 bit；这不是 LUT 实测下降比例，入口 rebuilt 层次仍可能包含相邻组合逻辑。MRN metadata 在 16-lane 四级注册边界合计显式减少 98 bit/row（count 34、head/tail 标志 60、重复 profile 4）；综合器可能已经合并部分旧冗余，所以也不能据此直接预测 FF/LUT 收益。
+
+合法性依据：cache choices 的较高编号项被全部更低编号 eligible 屏蔽，故至多一个有效；cache response 使用相同优先屏蔽。TrIP read 的 PE、bank、word 与不同常量作等值比较，天然至多一个匹配。原来的可能多项 hitWays/invalidWays 优先策略未改为 OR。MRN 边界在入口由单叶有效性初始化，每次合并依 count 选择有效 child，空树/禁用 node 的 count 为零，故 valid 与 `count != 0` 一致；header/profile 沿同一 elastic handshake 传递，无需第二份 profile。取消初始化的 MSHR data 仅在 hit/refill 已写入后进入 Respond，control word 仅在完整 word 已编程且 programmedValid 为真时被选择。
+
+生成部署文件：
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=small'
+# 可选 DSP 提示版本，单独保存以便比较
+sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=small --dsp=true --output=target/area-small-dsp'
+```
+
+默认输出仍是 `generated-unified-small/UnifiedEndToEndSystem.v`，必须同时使用同目录 `TrapezoidSram.v`、`TrapezoidBenesRouteControl.sv`。Beneš 恢复 v0.92 的并行求解结构，但单实例内部沿用 v0.94 的保持周期优化；并非将动态布局和宽控制字写译码也恢复为旧版。入口 RAM 保持原来的异步读，未强制 BRAM。cache tag 和其他小 RAM 保持 `auto`，只对已有同步接口的 cache data 指定 `block`。Verilator 只验证行为，不证明最终使用 BRAM/DSP，也不证明目标频率达标。
+
+本轮验证结果：34 项最终回归全部通过，覆盖命令 FIFO、完整 PE、MRN、cache、SRAM、无解拆批和系统错误传播；另完成 128-lane MRN 功能回归。`PERowCommandFifoSpec` 将新旧 FIFO 并行驱动 6000 cycle，比较每拍 ready/valid、公共头与被 mode 选择的 payload，包含四 mode 随机序列、满队列反压和复位；`PERowStorageEquivalenceSpec` 将旧宽 FIFO PE 与新 union FIFO PE/DSP 提示版并行执行 128 条随机命令，完整有效响应和握手逐拍一致。`SyncSramStyleSpec` 用 2048 个随机读写周期验证 `auto/block` 两种风格的相同一拍读、同址返回旧值和无读使能时保持输出。
+
+接回优化后的单求解器内部 RTL 后，另一次 Beneš/PE-row/无解拆批回归的 27 项测试全部通过，并重新跑完 72 个端到端 case，所有 CSV 字段仍与原始 v0.92 相同。单个新旧 16-lane Beneš solver 的 1024 条逐周期对照也通过，控制字、routable、searchCycles 和 backtrackCount 均一致；没有用“恢复并行”掩盖单求解器本身增加的周期。
+
+`scripts/compare-mrn-rtl.py` 对比新旧部署 RTL 中的完整 `DualModeMrnTree`，本轮执行 12000 cycle，包含空间数据、两个 profile 的合法逐 node 配置写入、node 禁用、routeShift、temporal 请求、随机反压和中途复位。所有 ready/valid、有效空间/temporal 响应逐拍一致，记录到 4332 次空间接受、4327 次空间输出和 3622 次 temporal 输出；输入/输出数量差包括复位丢弃和测试停止时的在途项，不是新旧结果差异。脚本比较有效响应字段，无效周期的 payload 数值不是接口契约，也没有声明形式等价证明：
+
+```bash
+python3 scripts/compare-mrn-rtl.py \
+  --before target/area-v092-baseline-simulation/UnifiedEndToEndSystem.v \
+  --after generated-unified-small/UnifiedEndToEndSystem.v
+```
+
+新增 `scripts/synth-unified-fpga.tcl`，在指定器件和固定时钟下生成综合/可选 routed 利用率、重建层次、时序和 DCP：
+
+```bash
+FPGA_RTL_DIR=target/area-v092-baseline FPGA_OUT=target/fpga-area-before \
+  FPGA_CLOCK_NS=10 FPGA_ROUTE=1 \
+  vivado -mode batch -source scripts/synth-unified-fpga.tcl
+FPGA_RTL_DIR=generated-unified-small FPGA_OUT=target/fpga-area-after \
+  FPGA_CLOCK_NS=10 FPGA_ROUTE=1 \
+  vivado -mode batch -source scripts/synth-unified-fpga.tcl
+```
+
+默认 part 为 `xcu250-figd2104-2L-e`，Zynq 使用 `FPGA_PART=<实际器件>` 覆盖。比较 v0.92、各中间版本和可选 DSP 版本时，需固定 part/Vivado 版本/时钟/XDC/综合与实现选项，并分别保存 reports；脚本是无板级 wrapper 的 out-of-context 对照入口，不能替代完整 PS/PL block design 的时序约束。先对比同口径的 Total LUT、Logic LUT、LUTRAM、FF、BRAM、DSP 和 WNS，再判断是否保留映射提示。
+
+周期验证使用同一 v0.92 workload 和内存模型。基线在独立 worktree 的 `d28a8bf` RTL 上执行，只增加测试侧的 CSV 导出，不修改硬件。`EndToEndCycleSimulation` 新增 `--measurements=<路径>`，导出每个 category/sample/mode 的 total/first-write/DMA 周期、读写数、cache 计数、useful MAC、checksum 和 Beneš 计数，避免仅比较四舍五入的平均值：
+
+```bash
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=small --samples=3 --measurements=target/area-after.csv'
+```
+
+两个版本均通过 72 个 case（6 类 × 4 mode × 3 sample）的完整矩阵校验，逐 case 比较全部 25 个 CSV 字段相同，增加周期的 case 为 0。已保存 `target/area-v092-before.csv`、`target/area-v092-after.csv` 和 `target/area-cycle-comparison.json`。sample 0 的周期与 7.1 原表逐项一致，TrIP 的 MS×MS 为 1376、MS×D 为 1662；三个 sample 的均值如下：
+
+| Category | DenseIp | TrIp | TrGt | TrGs |
+| --- | ---: | ---: | ---: | ---: |
+| HS x HS | 1072.0 | 730.0 | 419.0 | 350.0 |
+| HS x MS | 1085.7 | 743.7 | 447.0 | 350.0 |
+| HS x D | 1117.0 | 775.0 | 585.0 | 350.0 |
+| MS x MS | 1492.7 | 1346.0 | 2167.7 | 1884.3 |
+| MS x D | 1858.0 | 1636.0 | 3855.3 | 2420.3 |
+| D x D | 1874.0 | 1938.0 | 8103.0 | 7328.0 |
+
+默认与 `--dsp=true` 两份部署 RTL 均通过完整顶层 Verilator lint（`-Wno-fatal`），没有 error，仍有位宽/常量比较 warning；Tcl 综合/实现入口只做了静态流程检查。最终结构仍为 8 个 Beneš 求解器、8 个数据 fabric、4 棵共享 MRN、4 个 523-bit command FIFO。默认部署文件的 SHA-256 记录在 `target/area-deployment-manifest.json`，原始 v0.92 的独立部署文件保存在 `target/area-v092-baseline`，可与新部署目录在相同 Vivado 设置下综合比较。
+
+用户提到的 3289/4513 周期属于另一组运行记录；当前仓库默认 small 的矩阵和样本得到的数值见 7.1，不能把不同参数和 workload 的绝对数值混用。保持周期的硬约束应由同一输入、相同反压与时钟下的新旧逐项比较来判断。面积下降、最高频率和布线后的实际收益仍待 FPGA 工具测量。
 
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 

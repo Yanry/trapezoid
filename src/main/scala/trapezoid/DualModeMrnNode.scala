@@ -88,7 +88,7 @@ class SpatialMrnControlMemory(
 
   private val configWidth = SpatialMrnNodeConfig(cfg).getBitsWidth
   val controlWords = Vec((0 until wordCount).map(_ =>
-    Reg(Bits(configWidth bits)) init 0))
+    Reg(Bits(configWidth bits))))
   val programmedValid = Vec((0 until wordCount).map(_ => RegInit(False)))
   val programAddress = UInt(addressWidth bits)
   programAddress := (io.program.payload.profile.asBits.asUInt *

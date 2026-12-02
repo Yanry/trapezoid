@@ -27,8 +27,9 @@ object UnifiedEndToEndRtlConfig {
       s"unknown scale $other; expected small, scaled-paper, or paper")
   }
 
-  def apply(scale: String): EndToEndSystemConfig = {
-    val (cfg, dimension) = core(scale)
+  def apply(scale: String, preferDspMultipliers: Boolean = false): EndToEndSystemConfig = {
+    val (sizedCore, dimension) = core(scale)
+    val cfg = sizedCore.copy(preferDspMultipliers = preferDspMultipliers)
     val paperScale = scale == "paper"
     val scaledPaper = scale == "scaled-paper"
     val tileCfg = TrIpTileConfig(
@@ -64,7 +65,8 @@ object UnifiedEndToEndRtlConfig {
         clientCount = cacheClientCount,
         requestIdWidth = 8,
         mshrsPerBank = 2,
-        refillChannelCount = 2)
+        refillChannelCount = 2,
+        dataRamStyle = "block")
     }
     val gustCfg = GustavsonCacheConfig(
       GustavsonTileConfig(
@@ -94,7 +96,10 @@ object GenerateUnifiedEndToEndSystem extends App {
   private val scale = options.getOrElse("scale", "small")
   private val outputDirectory = Paths.get(options.getOrElse(
     "output", s"generated-unified-$scale")).toAbsolutePath.normalize()
-  private val systemCfg = UnifiedEndToEndRtlConfig(scale)
+  private val dspOption = options.getOrElse("dsp", "false")
+  require(Set("true", "false").contains(dspOption), "--dsp must be true or false")
+  private val systemCfg = UnifiedEndToEndRtlConfig(scale,
+    preferDspMultipliers = dspOption.toBoolean)
 
   Files.createDirectories(outputDirectory)
   SpinalConfig(

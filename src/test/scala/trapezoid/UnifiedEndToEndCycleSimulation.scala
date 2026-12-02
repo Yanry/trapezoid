@@ -15,7 +15,7 @@ object EndToEndCycleSimulation extends App {
     val parts = argument.stripPrefix("--").split("=", 2)
     require(parts.length == 2,
       s"expected --mode=..., --category=..., --samples=..., --sample=..., " +
-        s"--timeout=..., or --scale=..., got $argument")
+        s"--timeout=..., --measurements=..., or --scale=..., got $argument")
     parts(0) match {
       case "mode" => System.setProperty("trapezoid.bench.mode", parts(1))
       case "category" => System.setProperty("trapezoid.bench.category", parts(1))
@@ -23,6 +23,7 @@ object EndToEndCycleSimulation extends App {
       case "sample" => System.setProperty("trapezoid.bench.sample", parts(1))
       case "timeout" => System.setProperty("trapezoid.bench.timeout", parts(1))
       case "scale" => System.setProperty("trapezoid.bench.scale", parts(1))
+      case "measurements" => System.setProperty("trapezoid.bench.measurements", parts(1))
       case other => throw new IllegalArgumentException(s"unknown benchmark option $other")
     }
   }
@@ -105,7 +106,8 @@ object EndToEndCycleSimulation extends App {
     clientCount = cacheClientCount,
     requestIdWidth = 8,
     mshrsPerBank = 2,
-    refillChannelCount = 2
+    refillChannelCount = 2,
+    dataRamStyle = "block"
   )
   private val gustCfg = GustavsonCacheConfig(
     GustavsonTileConfig(cfg,
@@ -747,6 +749,23 @@ object EndToEndCycleSimulation extends App {
   }
 
   println("\nTrapezoid RTL descriptor-to-C-write-response end-to-end cycles")
+  sys.props.get("trapezoid.bench.measurements").foreach { file =>
+    val path = Paths.get(file).toAbsolutePath.normalize()
+    Files.createDirectories(path.getParent)
+    val header = Vector("category", "sample", "mode", "totalCycles",
+      "firstWriteCycles", "readDmaActiveCycles", "writeDmaActiveCycles",
+      "readRequests", "writeRequests", "cacheHits", "cacheMisses",
+      "usefulMacs", "checksum") ++ benesCounterNames
+    val rows = measurements.map { m =>
+      (Vector[Any](m.category.name, m.sample, m.mode, m.totalCycles,
+        m.firstWriteCycles, m.readDmaActiveCycles, m.writeDmaActiveCycles,
+        m.readRequests, m.writeRequests, m.cacheHits, m.cacheMisses,
+        m.usefulMacs, m.checksum) ++ m.benesCounters).mkString(",")
+    }
+    Files.write(path, (header.mkString(",") + "\n" + rows.mkString("\n") + "\n")
+      .getBytes(StandardCharsets.UTF_8))
+    println(s"Per-workload RTL measurements: $path")
+  }
   println(s"Benchmark scale: $benchmarkScale")
   println(s"Matrix: ${dimension}x${dimension}; array: ${cfg.peRows} PE rows x " +
     s"${cfg.macLanes} MACs; cache: ${systemCfg.clusters.clusterCount} clusters x " +

@@ -50,6 +50,49 @@ case class PERowCommand(cfg: TrapezoidConfig) extends Bundle {
   val gustavson = GustavsonPayload(cfg)
 }
 
+/** The mutually exclusive operand formats share the descriptor FIFO bits. */
+case class StoredPERowCommand(cfg: TrapezoidConfig) extends Bundle {
+  val mode = TrapezoidDataflow()
+  val endOfTile = Bool()
+  val responseTag = UInt(cfg.responseTagWidth bits)
+  private val tripWidth = 2 * cfg.maxFibers *
+    (1 + cfg.coordinateWidth + cfg.fiberWidth + cfg.fiberWidth * cfg.dataWidth)
+  private val gustWidth = cfg.macLanes * (1 + 2 * cfg.coordinateWidth + cfg.dataWidth) +
+    cfg.cacheLineWords * (1 + cfg.aRegisterIndexWidth +
+      2 * cfg.coordinateWidth + cfg.dataWidth)
+  val operands = Bits(scala.math.max(tripWidth, gustWidth) bits)
+}
+
+class PERowCommandFifo(cfg: TrapezoidConfig) extends Component {
+  val io = new Bundle {
+    val push = slave(Stream(PERowCommand(cfg)))
+    val pop = master(Stream(PERowCommand(cfg)))
+  }
+  val fifo = new StreamFifoLowLatency(
+    StoredPERowCommand(cfg), depth = 4, latency = 1, useVec = false)
+  fifo.io.push.valid := io.push.valid
+  io.push.ready := fifo.io.push.ready
+  fifo.io.push.payload.mode := io.push.payload.mode
+  fifo.io.push.payload.endOfTile := io.push.payload.endOfTile
+  fifo.io.push.payload.responseTag := io.push.payload.responseTag
+  val ipMode = io.push.payload.mode === TrapezoidDataflow.DenseIp ||
+    io.push.payload.mode === TrapezoidDataflow.TrIp
+  fifo.io.push.payload.operands := Mux(ipMode,
+    io.push.payload.trip.asBits.resize(fifo.io.push.payload.operands.getWidth),
+    io.push.payload.gustavson.asBits.resize(fifo.io.push.payload.operands.getWidth))
+  io.pop.valid := fifo.io.pop.valid
+  fifo.io.pop.ready := io.pop.ready
+  io.pop.payload.mode := fifo.io.pop.payload.mode
+  io.pop.payload.endOfTile := fifo.io.pop.payload.endOfTile
+  io.pop.payload.responseTag := fifo.io.pop.payload.responseTag
+  // Only the branch selected by mode is observable in the PE datapath.
+  // Decoding both views avoids wide zeroing muxes for the inactive branch.
+  io.pop.payload.trip.assignFromBits(
+    fifo.io.pop.payload.operands.resize(io.pop.payload.trip.getBitsWidth))
+  io.pop.payload.gustavson.assignFromBits(
+    fifo.io.pop.payload.operands.resize(io.pop.payload.gustavson.getBitsWidth))
+}
+
 case class MatrixResult(cfg: TrapezoidConfig) extends Bundle {
   val valid = Bool()
   val row = UInt(cfg.coordinateWidth bits)

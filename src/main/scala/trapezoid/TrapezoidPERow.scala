@@ -128,7 +128,7 @@ object TrapezoidPERowComponent {
   * separated by elastic Stream stages. Every boundary propagates backpressure,
   * so several commands may be in flight without losing ordering.
   */
-class TrapezoidPERow(cfg: TrapezoidConfig)
+class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
     extends Component with TrapezoidPERowComponent {
   val io = TrapezoidPERowIo(cfg)
   val controlPrepareCycleCounter = Reg(UInt(32 bits)) init 0
@@ -208,12 +208,15 @@ class TrapezoidPERow(cfg: TrapezoidConfig)
     level
   }
 
-  // Stage 0: descriptor FIFO.  The command payload remains wide, but it is
-  // now decoupled from route-control preparation by two elastic entries.
+  // Stage 0: preserve descriptor timing/depth while sharing operand storage.
   val inputStage = if (cfg.macLanes > 64) {
     // Paper commands are tens of kilobits wide. Two elastic register stages
     // avoid flattening that payload into a single oversized FIFO RAM word.
     io.command.m2sPipe().m2sPipe()
+  } else if (shareCommandStorage) {
+    val fifo = new PERowCommandFifo(cfg)
+    fifo.io.push <> io.command
+    fifo.io.pop
   } else {
     val fifo = new StreamFifoLowLatency(
       PERowCommand(cfg), depth = 4, latency = 1, useVec = false)
@@ -534,6 +537,7 @@ class TrapezoidPERow(cfg: TrapezoidConfig)
     multiplied.laneAFiber(lane) := route.laneAFiber(lane)
     multiplied.laneBFiber(lane) := route.laneBFiber(lane)
     val laneProduct = route.laneAOperand(lane) * route.laneBOperand(lane)
+    if (cfg.preferDspMultipliers) laneProduct.addAttribute("use_dsp", "yes")
     multiplied.product(lane) := Mux(route.laneValid(lane),
       laneProduct.resize(cfg.accumulatorWidth), S(0, cfg.accumulatorWidth bits))
   }

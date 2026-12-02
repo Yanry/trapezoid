@@ -3,11 +3,27 @@ package trapezoid
 import spinal.core._
 import spinal.lib._
 
-/** Control and boundary state carried on one regular subtree link. */
-case class PERowMrnSubtreeMetadata(cfg: TrapezoidConfig) extends Bundle {
-  val count = UInt(log2Up(cfg.macLanes + 1) bits)
-  val head = PERowReducedProduct(cfg)
-  val tail = PERowReducedProduct(cfg)
+/** Boundary validity is exactly count != 0; segmentStart is not consumed. */
+case class PERowMrnBoundary(cfg: TrapezoidConfig) extends Bundle {
+  val row = UInt(cfg.coordinateWidth bits)
+  val column = UInt(cfg.coordinateWidth bits)
+  val destinationBank = UInt(cfg.localBankIndexWidth bits)
+  val destinationWordOffset = UInt(cfg.localWordIndexWidth bits)
+  val value = SInt(cfg.accumulatorWidth bits)
+
+  def assignEntry(entry: PERowReducedProduct): Unit = {
+    row := entry.row
+    column := entry.column
+    destinationBank := entry.destinationBank
+    destinationWordOffset := entry.destinationWordOffset
+    value := entry.value
+  }
+}
+
+case class PERowMrnSubtreeMetadata(cfg: TrapezoidConfig, capacity: Int) extends Bundle {
+  val count = UInt(log2Up(capacity + 1) bits)
+  val head = PERowMrnBoundary(cfg)
+  val tail = PERowMrnBoundary(cfg)
 }
 
 /** Internal sideband carried between registered MRN levels.
@@ -23,8 +39,7 @@ case class PERowMrnLevelPayload(
   require(subtreeCount >= 1 && subtreeCount <= cfg.macLanes)
 
   val reduction = PERowReductionPayload(cfg)
-  val profile = SpatialMrnProfile()
-  val subtrees = Vec(PERowMrnSubtreeMetadata(cfg), subtreeCount)
+  val subtrees = Vec(PERowMrnSubtreeMetadata(cfg, cfg.macLanes / subtreeCount), subtreeCount)
 }
 
 /** Runtime control for one augmented-tree node and its local switch fabric. */
@@ -97,7 +112,6 @@ class DualModeMrnLevel(
     io.input.payload.reduction.selectedColumns
   transformed.payload.reduction.effectualMacs :=
     io.input.payload.reduction.effectualMacs
-  transformed.payload.profile := io.input.payload.profile
 
   for (port <- 0 until cfg.localBanks if !temporalPortPositions.contains(port)) {
     io.temporalInputs(port).ready := False
@@ -109,7 +123,7 @@ class DualModeMrnLevel(
   val nodeConfigViolations = Vec(Bool(), nodeCount)
   val controlMemory = new SpatialMrnControlMemory(
     cfg, level, nodeCount, subtreeCapacity, temporalPortPositions)
-  controlMemory.io.profile := io.input.payload.profile
+  controlMemory.io.profile := io.input.payload.reduction.mrnProfile
   controlMemory.io.program.valid := io.program.valid
   controlMemory.io.program.payload := io.program.payload
 
@@ -124,8 +138,8 @@ class DualModeMrnLevel(
     val nodeConfig = controlMemory.io.nodeConfigs(node)
     val leftMetadata = io.input.payload.subtrees(node * 2)
     val rightMetadata = io.input.payload.subtrees(node * 2 + 1)
-    control.leftCount := leftMetadata.count
-    control.rightCount := rightMetadata.count
+    control.leftCount := leftMetadata.count.resize(countWidth)
+    control.rightCount := rightMetadata.count.resize(countWidth)
     control.nodeMode := nodeConfig.mode
     val configuredSlice = nodeConfig.subtreeBase ===
       U(subtreeBase, nodeConfig.subtreeBase.getWidth bits)
@@ -149,6 +163,8 @@ class DualModeMrnLevel(
     nodeConfigViolations(node) := !nodeConfigLegal
     val leftTail = leftMetadata.tail
     val rightHead = rightMetadata.head
+    val leftNonempty = leftMetadata.count =/= 0
+    val rightNonempty = rightMetadata.count =/= 0
 
     val temporalPort = temporalPortPositions.collectFirst {
       case (port, mappedNode) if mappedNode == node => port
@@ -162,7 +178,7 @@ class DualModeMrnLevel(
         val shared = DualModeMrnCell(
           cfg,
           Mux(useTemporal, io.temporalInputs(port).payload.left.valid,
-            leftTail.valid),
+            leftNonempty),
           Mux(useTemporal, io.temporalInputs(port).payload.left.row,
             leftTail.row),
           Mux(useTemporal, io.temporalInputs(port).payload.left.column,
@@ -170,7 +186,7 @@ class DualModeMrnLevel(
           Mux(useTemporal, io.temporalInputs(port).payload.left.value,
             leftTail.value),
           Mux(useTemporal, io.temporalInputs(port).payload.right.valid,
-            rightHead.valid),
+            rightNonempty),
           Mux(useTemporal, io.temporalInputs(port).payload.right.row,
             rightHead.row),
           Mux(useTemporal, io.temporalInputs(port).payload.right.column,
@@ -187,8 +203,8 @@ class DualModeMrnLevel(
       case None =>
         DualModeMrnCell(
           cfg,
-          leftTail.valid, leftTail.row, leftTail.column, leftTail.value,
-          rightHead.valid, rightHead.row, rightHead.column, rightHead.value)
+          leftNonempty, leftTail.row, leftTail.column, leftTail.value,
+          rightNonempty, rightHead.row, rightHead.column, rightHead.value)
     }
 
     // Per-node mapper control selects the spatial operation policy. Both
@@ -216,8 +232,8 @@ class DualModeMrnLevel(
     control.rightShift := rightShiftWide.resized
     nodeOrderViolations(node) := nodeActive && orderedMergeNode &&
       nodeConfig.checkOrdered &&
-      leftTail.valid &&
-      rightHead.valid && !cell.sameCoordinate && !cell.leftBeforeRight
+      leftNonempty &&
+      rightNonempty && !cell.sameCoordinate && !cell.leftBeforeRight
 
     val reducedBoundary = PERowReducedProduct(cfg)
     reducedBoundary.valid := control.reduceBoundary
@@ -230,14 +246,14 @@ class DualModeMrnLevel(
 
     val outputMetadata = transformed.payload.subtrees(node)
     outputMetadata.count := Mux(nodeActive, control.outputCount,
-      U(0, outputMetadata.count.getWidth bits))
-    outputMetadata.head := PERowReducedProduct(cfg).getZero
-    outputMetadata.tail := PERowReducedProduct(cfg).getZero
+      U(0, control.outputCount.getWidth bits)).resized
+    outputMetadata.head := PERowMrnBoundary(cfg).getZero
+    outputMetadata.tail := PERowMrnBoundary(cfg).getZero
     when(nodeActive) {
       when(control.leftCount =/= 0) {
         outputMetadata.head := leftMetadata.head
         when(control.reduceBoundary && control.leftCount === 1) {
-          outputMetadata.head := reducedBoundary
+          outputMetadata.head.assignEntry(reducedBoundary)
         }
       } elsewhen(control.rightCount =/= 0) {
         outputMetadata.head := rightMetadata.head
@@ -245,7 +261,7 @@ class DualModeMrnLevel(
       when(control.rightCount =/= 0) {
         outputMetadata.tail := rightMetadata.tail
         when(control.reduceBoundary && control.rightCount === 1) {
-          outputMetadata.tail := reducedBoundary
+          outputMetadata.tail.assignEntry(reducedBoundary)
         }
       } elsewhen(control.leftCount =/= 0) {
         outputMetadata.tail := leftMetadata.tail
@@ -365,12 +381,11 @@ class DualModeMrnTree(cfg: TrapezoidConfig) extends Component {
   treeInput.valid := io.input.valid
   io.input.ready := treeInput.ready
   treeInput.payload.reduction := io.input.payload
-  treeInput.payload.profile := io.input.payload.mrnProfile
   for (lane <- 0 until cfg.macLanes) {
     treeInput.payload.subtrees(lane).count :=
       io.input.payload.lanes(lane).valid.asUInt.resized
-    treeInput.payload.subtrees(lane).head := io.input.payload.lanes(lane)
-    treeInput.payload.subtrees(lane).tail := io.input.payload.lanes(lane)
+    treeInput.payload.subtrees(lane).head.assignEntry(io.input.payload.lanes(lane))
+    treeInput.payload.subtrees(lane).tail.assignEntry(io.input.payload.lanes(lane))
   }
 
   var stage = treeInput

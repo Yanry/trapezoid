@@ -111,7 +111,7 @@ class DualModeMrnNodeSpec extends AnyFunSuite {
         dut.io.input.payload.reduction.overflow #= false
         dut.io.input.payload.reduction.selectedColumns #= 0
         dut.io.input.payload.reduction.effectualMacs #= 0
-        dut.io.input.payload.profile #= SpatialMrnProfile.OrderedMerge
+        dut.io.input.payload.reduction.mrnProfile #= SpatialMrnProfile.OrderedMerge
         dut.io.output.ready #= false
         for (lane <- 0 until cfg.macLanes) {
           val entry = dut.io.input.payload.reduction.lanes(lane)
@@ -123,15 +123,11 @@ class DualModeMrnNodeSpec extends AnyFunSuite {
           entry.destinationWordOffset #= 0
           entry.value #= 0
           dut.io.input.payload.subtrees(lane).count #= 0
-          dut.io.input.payload.subtrees(lane).head.valid #= false
-          dut.io.input.payload.subtrees(lane).head.segmentStart #= false
           dut.io.input.payload.subtrees(lane).head.row #= 0
           dut.io.input.payload.subtrees(lane).head.column #= 0
           dut.io.input.payload.subtrees(lane).head.destinationBank #= 0
           dut.io.input.payload.subtrees(lane).head.destinationWordOffset #= 0
           dut.io.input.payload.subtrees(lane).head.value #= 0
-          dut.io.input.payload.subtrees(lane).tail.valid #= false
-          dut.io.input.payload.subtrees(lane).tail.segmentStart #= false
           dut.io.input.payload.subtrees(lane).tail.row #= 0
           dut.io.input.payload.subtrees(lane).tail.column #= 0
           dut.io.input.payload.subtrees(lane).tail.destinationBank #= 0

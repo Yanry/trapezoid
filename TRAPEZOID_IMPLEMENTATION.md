@@ -232,6 +232,22 @@ BENES_OUT=/tmp/benes-after \
 
 脚本生成单个 16-lane solver 的 utilization、hierarchy、timing、checkpoint 和输入记录；`BENES_PART`、`BENES_CLOCK_NS` 可覆盖器件和周期。整体四行共享收益还需重新综合 `generated-unified-small` 中全部依赖 RTL 并对照层级报告。当前环境没有 Vivado，已做 Tcl 流程静态检查，但没有本轮 LUT/FF/DSP 或时序实测值；用户提供的 64,156 LUT 是优化前外部综合数据，不是本轮测量。拿到单求解器和整机报告后，再决定是否将组合扫描逐周期化。
 
+2026-12-02 进一步优化 `base_four`，本轮先完成不增加周期的组合逻辑简化：
+
+```text
+四个 source/valid
+  → 共享计算 6 条冲突边（01、02、03、12、13、23）
+  → 8 个常量候选颜色掩码检查
+  → 优先选择数值最小的合法颜色
+  → 根据选中的颜色生成一次 12-bit 控制字
+```
+
+旧版在 16 个候选方向的循环中同时检查 source 冲突并生成控制字；新版让候选共享 source 比较，只根据选定颜色执行一次首级/内部控制字译码。冲突图只约束相邻顶点颜色不同，合法颜色 `c` 的逐位取反 `15-c` 也合法，因此若有解，最小合法颜色必定在 0～7。固定最高颜色位为 0，而不是任意固定其他顶点，保留了旧版从 0 到 15 枚举时选出的完整控制字，包括未使用连接的默认位。
+
+该改动作用于所有宽度求解器到达四路基础子网时的组合逻辑；16/128 路数据 fabric、small 每行 A/B 共享方式、控制缓存、完整回溯和失败拆批机制均不变。四路穷举回归在原有 fabric 输出验证外，新增对旧版 16 候选策略的软件参考逐位比较完整控制字，并检查接收请求后 2 个时钟周期产生响应；共覆盖 16 个 valid mask × 256 个 source 编码。另将修改前后的 16-lane solver 并行运行 1024 条请求，逐周期检查 ready/valid、routable、控制字、搜索周期和回溯次数，全部一致；这是定向与随机仿真对照，不是形式证明。
+
+本轮尚未将 `firstControls` 扫描串行化，也未压缩递归 frame 存储。这样可以先用单求解器综合报告单独评估四路基础求解器的收益。对照本轮修改前 RTL 可使用 `git show 6786e75:src/main/resources/rtl/TrapezoidBenesRouteControl.sv`，并复用上述 `BENES_RTL`/`BENES_OUT` 综合入口；不能仅凭候选数减半就宣称 LUT 减半。当前环境仍没有 Vivado，实际 LUT/FF 和关键路径改善需在目标器件测量。
+
 回归入口为 `sbt -batch 'testOnly trapezoid.BenesDistributionFabricSpec trapezoid.TrapezoidPERowSpec'`。覆盖四路所有 mapping/valid mask、所有未溢出的 small MFIU mask、16 路回溯反例、不可路由响应及恢复、随机 permutation/由真实 switch controls 构造的 multicast、响应背压、求解中复位、128 路完整 fabric，以及 PE 命令/tag/operand 对齐和单侧失败注入。另验证 16/128 路广播和 masked-spread 快路径的真实 fabric 输出，16/32-lane PE 的单侧搜索、warm cache、短前缀复用及 endOfTile 失效。定向 MFIU 反例为 `A masks=[224,206,18,34]`、`B masks=[160,33,198,1]`，8-wide fiber、16 MAC、14 个有效乘法，最终应产生 9 个坐标结果。Vivado 综合、时序、面积和功耗尚需目标平台工具验证。
 
 ### 4.5 Reduction tree 和 MRN
@@ -423,7 +439,7 @@ descriptor accepted
 
 ## 7. 两个 RTL 周期测试
 
-版本说明：2026-11-25 至 11-26 已替换通用 Benes 求解器并调整 PE row 控制等待逻辑；2026-12-01 又完成 small 固定控制切片与每行 A/B 共享求解器。7.1 同时列出 11-26 基线和 12-01 当前结果；7.2 仍保留 2026-11-10 的历史基线，尤其其中 TrIP 的 cold-route 周期不能直接代表新实现。计时边界和测试入口不变。
+版本说明：2026-11-25 至 11-26 已替换通用 Benes 求解器并调整 PE row 控制等待逻辑；2026-12-01 又完成 small 固定控制切片与每行 A/B 共享求解器，12-02 简化四路基础求解器。7.1 同时列出 11-26 基线和 12-01 结果，12-02 已复测后者且周期不变；7.2 仍保留 2026-11-10 的历史基线，尤其其中 TrIP 的 cold-route 周期不能直接代表新实现。计时边界和测试入口不变。
 
 ### 7.1 `EndToEndCycleSimulation`
 
@@ -535,6 +551,12 @@ sbt -batch 'testOnly trapezoid.BenesDistributionFabricSpec -- -z sixteen'
 本轮先后通过常量布局和固定切片两个阶段的全部 8 项 Beneš 回归，随后通过含新增共享仲裁测试的 9 项 Beneš 和 14 项 PE-row 回归。最终计数逻辑又单独验证了 owner 归属、反压和复位，并完成 `TrIpRouteRetrySpec`、`TrIpTileControllerSpec`、`UnifiedEndToEndSystemSpec` 的 10 项测试；真实无解 B 路由仍返回失败，经拆批后完整有符号矩阵得到 `C[6,0]=-14`。本次没有重新运行 7.2；32/128-lane 保留独立 A/B 求解器，不能用 small 新周期替换 paper 单行历史表。
 
 12-01 的部署文件已重新生成到 `generated-unified-small`，同目录 solver dependency 与源文件一致；最终完整顶层 Verilator lint 无 error，仍有类型宽度和常量比较 warning。Verilator 展开层级实际包含 4 个 `TrapezoidBenesRouteControl` 和 8 个 `BenesDistributionFabric`，验证了共享求解器没有替换或删除 A/B 数据交换网络。该层级实例数验证不能替代 LUT/FF/DSP 综合报告。
+
+2026-12-02 完成四路基础求解器简化后，再次通过全部 9 项 Beneš 测试，以及 14 项 PE-row 和 5 项 `TrIpRouteRetrySpec` 测试。四路穷举检查完整控制字和 2-cycle 响应延迟，16-lane 新旧 RTL 对照检查了 1024 条请求。无解路由拆批、反压、复位、完整有符号矩阵的 `C[6,0]=-14` 和最终错误上报均通过。
+
+随后重新运行 `sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=small --samples=1'`，全部 24 个 case 的矩阵结果、写数量和跨 mode checksum 通过，所有周期、DMA/cache 指标及 Beneš 计数表均与 12-01 逐项一致。当前 TrIP 的 MS×MS 仍为 1468 cycle、MS×D 仍为 1766 cycle，其余数值沿用上表；本次组合逻辑优化没有增加求解状态或端到端周期。实际 LUT/FF、关键路径和工作频率仍需综合测量，未将“候选数 16→8”当作面积实测结果。本轮未重跑 7.2。
+
+12-02 已重新生成 `generated-unified-small/UnifiedEndToEndSystem.v` 及同目录依赖文件，solver dependency 与源文件逐字节一致；完整顶层通过 Verilator lint，无 error，仍有位宽和常量比较 warning。后续每周期扫描及递归存储压缩应分别作为独立改动，在当前版本上比较综合资源和新增周期。
 
 ### 7.2 `PaperSinglePERowCycleSimulation`
 

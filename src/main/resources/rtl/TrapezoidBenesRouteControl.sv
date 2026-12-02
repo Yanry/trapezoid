@@ -149,53 +149,69 @@ module TrapezoidBenesRouteControl #(
     end
 
     generate if (LANES >= 4) begin : base_four
+        wire [5:0] conflictEdges;
+        wire [7:0] candidateAllowed;
+        logic [3:0] selectedColor;
         integer candidate;
-        integer vertex;
-        integer otherVertex;
         integer firstControl;
         integer outputLane;
-        integer sourceVertex;
-        integer sourceOtherVertex;
-        logic candidateLegal;
+        logic [INDEX_WIDTH-1:0] sourceVertex;
+
+        // Pair order: 01, 02, 03, 12, 13, 23. Each source comparison is shared.
+        for (genvar vertex = 0; vertex < 4; vertex = vertex + 1) begin : edge_from
+            for (genvar other = vertex + 1; other < 4; other = other + 1) begin : edge_to
+                localparam integer EDGE = vertex * (7 - vertex) / 2 + other - vertex - 1;
+                wire [INDEX_WIDTH-1:0] sourceA = frameSources[depth][vertex*INDEX_WIDTH +: INDEX_WIDTH];
+                wire [INDEX_WIDTH-1:0] sourceB = frameSources[depth][other*INDEX_WIDTH +: INDEX_WIDTH];
+                assign conflictEdges[EDGE] = frameValid[depth][vertex] && frameValid[depth][other] &&
+                    ((((vertex ^ 1) == other) && sourceA != sourceB) ||
+                     ((sourceA >> 1) == (sourceB >> 1) && sourceA[0] != sourceB[0]));
+            end
+        end
+
+        // A legal coloring and its complement are both legal. The smallest
+        // legal 4-bit coloring is therefore in 0..7, preserving old priority.
+        for (genvar color = 0; color < 8; color = color + 1) begin : candidate_check
+            localparam logic [5:0] SAME_COLOR_EDGES = {
+                ((color >> 2) & 1) == ((color >> 3) & 1),
+                ((color >> 1) & 1) == ((color >> 3) & 1),
+                ((color >> 1) & 1) == ((color >> 2) & 1),
+                ((color >> 0) & 1) == ((color >> 3) & 1),
+                ((color >> 0) & 1) == ((color >> 2) & 1),
+                ((color >> 0) & 1) == ((color >> 1) & 1)
+            };
+            assign candidateAllowed[color] = !(|(conflictEdges & SAME_COLOR_EDGES));
+        end
+
         always_comb begin
             base4Controls = '0;
             base4Legal = 1'b0;
-            candidateLegal = 1'b0;
+            selectedColor = '0;
             sourceVertex = 0;
-            sourceOtherVertex = 0;
-            for (candidate = 0; candidate < 16; candidate = candidate + 1) begin
-                candidateLegal = 1'b1;
-                for (vertex = 0; vertex < 4; vertex = vertex + 1) begin
-                    for (otherVertex = vertex + 1; otherVertex < 4; otherVertex = otherVertex + 1) begin
-                        sourceVertex = int'(frameSources[depth][vertex*INDEX_WIDTH +: INDEX_WIDTH]);
-                        sourceOtherVertex = int'(frameSources[depth][otherVertex*INDEX_WIDTH +: INDEX_WIDTH]);
-                        if (frameValid[depth][vertex] && frameValid[depth][otherVertex] &&
-                            ((((vertex ^ 1) == otherVertex) && sourceVertex != sourceOtherVertex) ||
-                             (((sourceVertex >> 1) == (sourceOtherVertex >> 1)) &&
-                              ((sourceVertex & 1) != (sourceOtherVertex & 1)))) &&
-                            ((candidate >> vertex) & 1) == ((candidate >> otherVertex) & 1))
-                            candidateLegal = 1'b0;
+            for (candidate = 0; candidate < 8; candidate = candidate + 1) begin
+                if (candidateAllowed[candidate] && !base4Legal) begin
+                    base4Legal = 1'b1;
+                    selectedColor = 4'(candidate);
+                end
+            end
+            // Decode only the selected coloring, rather than all candidates.
+            if (base4Legal) begin
+                base4Controls[11:8] = selectedColor;
+                for (firstControl = 0; firstControl < 4; firstControl = firstControl + 1) begin
+                    for (outputLane = 0; outputLane < 4; outputLane = outputLane + 1) begin
+                        sourceVertex = frameSources[depth][outputLane*INDEX_WIDTH +: INDEX_WIDTH];
+                        if (frameValid[depth][outputLane] &&
+                            (sourceVertex >> 1) == INDEX_WIDTH'(firstControl >> 1) &&
+                            selectedColor[outputLane] == ((firstControl & 1) != 0))
+                            base4Controls[firstControl] = frameSources[depth][outputLane*INDEX_WIDTH];
                     end
                 end
-                if (candidateLegal && !base4Legal) begin
-                    base4Legal = 1'b1;
-                    base4Controls[11:8] = 4'(candidate);
-                    for (firstControl = 0; firstControl < 4; firstControl = firstControl + 1) begin
-                        for (outputLane = 0; outputLane < 4; outputLane = outputLane + 1) begin
-                            sourceVertex = int'(frameSources[depth][outputLane*INDEX_WIDTH +: INDEX_WIDTH]);
-                            if (frameValid[depth][outputLane] &&
-                                (sourceVertex >> 1) == (firstControl >> 1) &&
-                                ((candidate >> outputLane) & 1) == (firstControl & 1))
-                                base4Controls[firstControl] = frameSources[depth][outputLane*INDEX_WIDTH];
-                        end
-                    end
-                    for (outputLane = 0; outputLane < 4; outputLane = outputLane + 1) begin
-                        if (frameValid[depth][outputLane]) begin
-                            if (((candidate >> outputLane) & 1) != 0)
-                                base4Controls[6+outputLane/2] = frameSources[depth][outputLane*INDEX_WIDTH+1];
-                            else
-                                base4Controls[4+outputLane/2] = frameSources[depth][outputLane*INDEX_WIDTH+1];
-                        end
+                for (outputLane = 0; outputLane < 4; outputLane = outputLane + 1) begin
+                    if (frameValid[depth][outputLane]) begin
+                        if (selectedColor[outputLane])
+                            base4Controls[6+outputLane/2] = frameSources[depth][outputLane*INDEX_WIDTH+1];
+                        else
+                            base4Controls[4+outputLane/2] = frameSources[depth][outputLane*INDEX_WIDTH+1];
                     end
                 end
             end

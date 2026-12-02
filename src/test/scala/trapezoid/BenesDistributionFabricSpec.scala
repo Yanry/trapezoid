@@ -20,6 +20,37 @@ class BenesDistributionFabricSpec extends AnyFunSuite {
   )
 
   private def payload(value: Int): Int = (value << 1) | 1
+
+  /** Previous 16-candidate policy, including the control bits of unused links. */
+  private def fourLaneReferenceControls(mapping: Vector[Int]): BigInt = {
+    if (mapping.forall(_ < 0)) return BigInt(0)
+    val color = (0 until 16).find { candidate =>
+      (for {
+        left <- 0 until 4
+        right <- left + 1 until 4
+        if mapping(left) >= 0 && mapping(right) >= 0
+        conflict = ((left ^ 1) == right && mapping(left) != mapping(right)) ||
+          ((mapping(left) >> 1) == (mapping(right) >> 1) &&
+            (mapping(left) & 1) != (mapping(right) & 1))
+      } yield !conflict || ((candidate >> left) & 1) != ((candidate >> right) & 1)).forall(identity)
+    }.get
+    val bits = Array.fill(12)(false)
+    for (lane <- 0 until 4) bits(8 + lane) = ((color >> lane) & 1) != 0
+    for (input <- 0 until 4; output <- 0 until 4 if mapping(output) >= 0) {
+      if ((mapping(output) >> 1) == (input >> 1) &&
+          ((color >> output) & 1) == (input & 1)) {
+        bits(input) = (mapping(output) & 1) != 0
+      }
+    }
+    for (output <- 0 until 4 if mapping(output) >= 0) {
+      val base = if (((color >> output) & 1) != 0) 6 else 4
+      bits(base + output / 2) = (mapping(output) & 2) != 0
+    }
+    bits.zipWithIndex.foldLeft(BigInt(0)) {
+      case (result, (set, index)) => if (set) result.setBit(index) else result
+    }
+  }
+
   private def mappingFromControls(inputs: Vector[Int], controls: BigInt): Vector[Int] = {
     val width = inputs.size
     if (width == 2) {
@@ -242,7 +273,11 @@ class BenesDistributionFabricSpec extends AnyFunSuite {
         val mapping = Vector.tabulate(4) { output =>
           if ((valid & (1 << output)) != 0) (encoded >> (2 * output)) & 3 else -1
         }
-        route(dut, mapping, expectedRoutable = true, holdCycles = if (encoded == 0) 3 else 0)
+        val (cycles, controls) = route(dut, mapping, expectedRoutable = true,
+          holdCycles = if (encoded == 0) 3 else 0)
+        assert(cycles == 2, s"four-lane latency changed for $mapping")
+        assert(controls == fourLaneReferenceControls(mapping),
+          s"four-lane control priority changed: valid=$valid sources=$encoded")
       }
     }
   }

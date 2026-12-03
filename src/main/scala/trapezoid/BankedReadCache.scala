@@ -222,7 +222,7 @@ class BankedReadCache(cacheCfg: CacheConfig) extends Component {
 
   for (bank <- 0 until cacheCfg.bankCount) {
     val selectedRequest = CacheReadRequest(cacheCfg)
-    selectedRequest.assignFromBits(MuxOH(selectedClientOH(bank),
+    selectedRequest.assignFromBits(MuxOH.or(selectedClientOH(bank),
       io.requests.map(_.payload.asBits)))
     val accept = bankAccepts(bank) && !io.clear
     val requestSet = setOf(selectedRequest.address)
@@ -385,7 +385,7 @@ class BankedReadCache(cacheCfg: CacheConfig) extends Component {
       }
     }
     responseQueues(client).io.push.valid := choices.orR
-    responseQueues(client).io.push.payload.assignFromBits(MuxOH(choices, payloads))
+    responseQueues(client).io.push.payload.assignFromBits(MuxOH.or(choices, payloads))
     requestOrder(client).io.pop.ready := responseQueues(client).io.push.fire
     switch(acceptedByClient(client) ## io.responses(client).fire) {
       is(B"10") { outstandingCounts(client) := outstandingCounts(client) + 1 }

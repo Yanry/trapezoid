@@ -304,15 +304,22 @@ class DualModeMrnLevel(
       }
     }
     val routedRight = rightRouteStages.last
+    val leftLastPosition = (control.leftCount - 1).resize(countWidth)
+    val reducedData = PERowMrnBoundary(cfg)
+    reducedData.assignEntry(reducedBoundary)
 
     for (position <- 0 until subtreeCapacity) {
       val output = transformed.payload.reduction.lanes(subtreeBase + position)
-      output := PERowReducedProduct(cfg).getZero
       val positionValue = U(position, countWidth bits)
+      val inRange = positionValue < control.outputCount
       val fromLeft = positionValue < control.leftCount
       val isReducedBoundary = control.reduceBoundary &&
         control.leftCount =/= 0 &&
-        positionValue === (control.leftCount - 1)
+        positionValue === leftLastPosition
+      // Mutually exclusive for every position, including programmed shifts.
+      val chooseLeft = inRange && fromLeft && !isReducedBoundary
+      val chooseBoundary = inRange && fromLeft && isReducedBoundary
+      val chooseRight = inRange && !fromLeft
       val selectedLeft = PERowReducedProduct(cfg)
       if (position < childCapacity) {
         selectedLeft := leftEntries(position)
@@ -320,33 +327,22 @@ class DualModeMrnLevel(
         selectedLeft := PERowReducedProduct(cfg).getZero
       }
 
-      when(positionValue < control.outputCount) {
-        when(fromLeft) {
-          output.valid := selectedLeft.valid
-          output.row := selectedLeft.row
-          output.column := selectedLeft.column
-          output.destinationBank := selectedLeft.destinationBank
-          output.destinationWordOffset := selectedLeft.destinationWordOffset
-          output.value := selectedLeft.value
-          when(isReducedBoundary) {
-            // Preserve the rightmost source identity after a TrGT coalesce.
-            output.row := rightHead.row
-            output.column := rightHead.column
-            output.destinationBank := rightHead.destinationBank
-            output.destinationWordOffset := rightHead.destinationWordOffset
-            output.value := cell.reducedValue
-          }
-        } otherwise {
-          output.valid := routedRight(position).valid
-          output.row := routedRight(position).row
-          output.column := routedRight(position).column
-          output.destinationBank := routedRight(position).destinationBank
-          output.destinationWordOffset :=
-            routedRight(position).destinationWordOffset
-          output.value := routedRight(position).value
-        }
-        output.segmentStart := True
-      }
+      val leftData = PERowMrnBoundary(cfg)
+      val rightData = PERowMrnBoundary(cfg)
+      leftData.assignEntry(selectedLeft)
+      rightData.assignEntry(routedRight(position))
+      val selectedData = PERowMrnBoundary(cfg)
+      selectedData.assignFromBits(MuxOH.or(
+        Seq(chooseLeft, chooseBoundary, chooseRight).toIndexedSeq,
+        Seq(leftData.asBits, reducedData.asBits, rightData.asBits)))
+      output.valid := inRange && Mux(fromLeft,
+        selectedLeft.valid, routedRight(position).valid)
+      output.segmentStart := inRange
+      output.row := selectedData.row
+      output.column := selectedData.column
+      output.destinationBank := selectedData.destinationBank
+      output.destinationWordOffset := selectedData.destinationWordOffset
+      output.value := selectedData.value
     }
   }
 

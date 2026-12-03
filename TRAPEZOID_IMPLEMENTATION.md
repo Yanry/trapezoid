@@ -724,6 +724,70 @@ sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=small --sampl
 
 用户提到的 3289/4513 周期属于另一组运行记录；当前仓库默认 small 的矩阵和样本得到的数值见 7.1，不能把不同参数和 workload 的绝对数值混用。保持周期的硬约束应由同一输入、相同反压与时钟下的新旧逐项比较来判断。面积下降、最高频率和布线后的实际收益仍待 FPGA 工具测量。
 
+## 9.3 v0.95 之后的保持周期面积优化（2026-12-03）
+
+本轮从 `optimize/v0.92-area` 的 `90631e5`（v0.95）继续修改，没有回退硬件，也没有重新共享 A/B Beneš solver。用户提供的布线结果为 177171 LUT、84441 FF、88 BRAM、0 DSP，其中 MRN 46260 LUT、cache 25115 LUT、TrGT 预取调度 22489 LUT、八个 Beneš solver 14658 LUT。这些是外部 v0.95 基线，不是本轮测得的面积；不同重建层次可能合并逻辑，不能直接相加估计节省量。
+
+本轮实际修改如下：
+
+| 源码 | 修改 | 等价与周期约束 |
+| --- | --- | --- |
+| `DualModeMrnNode.scala` | 两个 operand 的加法前门控改为 `same ? resize(left + right) : 0` | 加法和截断保持同一有符号位宽；没有共享不同 node 的算术资源，没有增加寄存级 |
+| `DualModeMrnTree.scala` | 将每个输出的 left/boundary/right 控制与宽数据选择分离，互斥选择用按位 AND-OR | 三个选择至多一个有效；全零选择时数据仍为零；有效 outer response 中的无效 lane 字段也保留原值 |
+| `DualModeMrnNode.scala`、`DualModeRadixKMrnTree.scala`、`GustavsonRadixKMrnControl.scala` | 复用无符号 `row ## column` 比较 key | 与原 row 优先、column 次之的字典序一致，保留完整坐标范围 |
+| `BankedReadCache.scala`、`TrIpTileController.scala` | 将已证明互斥的宽选择明确写成 `MuxOH.or` | cache 仍保留低编号优先；未改动可多选的 hitWays/invalidWays 仲裁 |
+| `UnifiedEndToEndSystem.scala` | 新增 `CachedTrGtSourceDescriptor`，合并 A、B 基址、lineCount、lineBase 的寄存与读写译码 | 四字段原本同拍、同地址写入；保持组合读、各字段原初始化、双 group 和 refill reorder；独立更新的 valid/cursor 未打包进去 |
+| `UnifiedEndToEndCycleSimulation.scala` | 增加 `--dsp=true` 和 `handshakeTrace` | DSP 仅使用已有 `use_dsp=yes` 提示，单独生成与验证，不更改默认部署或源码流水 |
+
+SpinalHDL **1.7.0 的 `MuxOH(...)` 与 `MuxOH.or(...)` 不能混用**。前者在多路情况下先编码索引，选择全零时会选第 0 项；后者显式对各项 AND 后 OR，全零时得到零。本轮最初的 MRN 改写被逐拍对照发现有无效 lane 字段差异，改成 `.or` 后才通过。v0.95 的 cache/TrIP 已有互斥译码，但调用的是前者；本轮才明确生成 AND-OR 结构，不能把以前的写法再次计作本轮已测得的面积收益。MRN 没有取消中间无效数据清零。
+
+TrGT 描述符仍使用寄存器：这里整理的是访问结构，没有将组合读取改成一拍 BRAM。没有缩小 8-bit 坐标、32-bit 累加或 72-bit paper 累加接口，没有增加控制状态，也没有减小 FIFO。加法后门控的目标是减少宽门控逻辑，不保证动态功耗降低；不同坐标时加法器的内部翻转可能增加，功耗仍需活动数据分析。
+
+验证同时使用独立 v0.95 worktree 的真实 RTL 和本轮 RTL。基线只复制测试侧的 trace/CSV 导出代码，硬件保持 `90631e5`。端到端 CSV 的前 25 列保留，追加第 26 列 `handshakeTrace`：每个时钟沿前记录 descriptor、所有 DMA 读写请求/响应的 valid、ready，valid 时的完整 payload，以及 busy/done/error，生成 SHA-256。它包含 valid 且尚未 ready 的等待周期，因此不只是比较最终握手次数；未记录 valid=0 时的 payload。该方法提供有限仿真输入的逐拍证据，不是形式等价证明。
+
+复现端到端验证与对照：
+
+```bash
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=small --samples=3 --measurements=target/area-v096-after.csv'
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=small --samples=3 --dsp=true --measurements=target/area-v096-dsp.csv'
+python3 scripts/compare-cycle-measurements.py \
+  --before target/area-v095-before-trace.csv --after target/area-v096-after.csv \
+  --output target/area-v096-comparison.json
+python3 scripts/compare-cycle-measurements.py \
+  --before target/area-v095-before-trace.csv --after target/area-v096-dsp.csv \
+  --output target/area-v096-dsp-comparison.json
+```
+
+基线 CSV 是本次运行保存在 `target` 下的产物，不是仓库自带 fixture；重新建立基线时，应在 `90631e5` 的独立工作目录仅加入同一份测试侧 trace instrumentation，再以相同参数运行。比较脚本要求 case 集合、字段列表和所有字段完全一致，拒绝空文件、重复 case 和缺失 trace；只比较平均周期不满足本轮验收。
+
+本轮默认版实测：72 个 case（6 类 × 4 mode × 3 sample）全部通过矩阵校验，与 v0.95 的全部 26 列逐项相同，增加周期的 case 为 **0**；两份完整 CSV 的 SHA-256 都为 `72928cfd8b129f75b9d2e6337f4602674685327604d161fbd1dc89815bfe7f28`。因此总周期仍为 9.2 表中数值，未用平均值掩盖单 case 变化。结果保存在 `target/area-v096-comparison.json`。
+
+DSP 提示版另跑 72 个 case，也通过全部矩阵校验，26 列与相同 v0.95 基线完全一致，CSV 校验值同上。对照报告为 `target/area-v096-dsp-comparison.json`。本轮合计 144 个端到端 case；Verilator 忽略物理 DSP 映射提示，因此这些结果证明当前 RTL 行为和握手保持，实际 DSP 使用与物理时序仍须 Vivado 验证。
+
+两批定向回归共 **41 项通过**：`DualModeMrnNodeSpec`、`CachedTrGtPingPongSpec`、`BankedReadCacheSpec`、`TrIpTileControllerSpec`，以及 `TrapezoidPERowSpec`、`TrIpRouteRetrySpec`、`PERowStorageEquivalenceSpec`、`DualModeRadixKMrnSpec`。覆盖随机反压、四模式命令与无效分支、复位恢复、无解路由第二个 K tile 拆批、最终失败传播、双 group 多 outstanding/reorder、mapper 配置、128-lane 共享 radix-K MRN。新增 cell 测试对 32/72-bit 数值各检查 4096 组有效性/坐标/极值/溢出输入，并与软件计算的定宽有符号和、完整无符号坐标顺序比较。
+
+独立 MRN 逐拍对照：
+
+```bash
+python3 scripts/compare-mrn-rtl.py \
+  --before target/area-v095-before/UnifiedEndToEndSystem.v \
+  --after generated-unified-small/UnifiedEndToEndSystem.v \
+  --output target/mrn-v096-final
+```
+
+该对照执行 12000 周期，空间接受/输出为 4332/4327，temporal 输出为 3622；中途复位和终止时在途项使接受数与输出数不同，新旧记录一致。所有 ready/valid、有效空间响应（包含其中无效 lane 的字段）与有效 temporal 响应均一致。没有把无效字段从原比较中移除来通过测试。
+
+默认部署与 DSP 变体分别生成到不同目录：
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=small'
+sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=small --dsp=true --output=target/area-v096-dsp'
+```
+
+默认目录三份 RTL 与 `target/area-v096-after` 的已验证文件逐字节相同；DSP 目录只作为独立候选。两版顶层均通过 Verilator `--lint-only -Wno-fatal`，没有 error，仍有位宽/常量比较 warning。默认版没有 DSP 提示，DSP 版每个共享 PE 模块有 16 条乘积 `use_dsp=yes` 声明。实际展开仍为四行 × 16 MAC、八个并行 Beneš solver、八个 A/B fabric 和四棵共享 MRN。Beneš 求解器及 SRAM 依赖文件与 v0.95 逐字节相同。部署文件、修改源码的 SHA-256 和两份周期对照记录在 `target/area-v096-deployment-manifest.json`；生成头中的 Git hash 仍指向当前基线 commit，应以该 manifest 区分尚未提交的优化版本。
+
+实际面积比较仍使用 9.2 的 `scripts/synth-unified-fpga.tcl`，分别令 `FPGA_RTL_DIR` 指向 `target/area-v095-before`、`generated-unified-small`、`target/area-v096-dsp`，并使用三个不同的 `FPGA_OUT`。固定实际部署的器件、Vivado 版本、原时钟周期和其余实现约束；不要直接把脚本默认 10 ns 当作原部署时钟。先比较 Total/Logic LUT、LUTRAM、FF、BRAM、DSP，再检查相同时钟下 routed WNS。本地没有 Vivado、routed DCP 或板卡连接，尚不能报告本轮 LUT 净减少量、DSP 实际映射或上板频率。
+
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 
 按优先级建议：

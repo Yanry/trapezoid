@@ -686,11 +686,11 @@ class TrIpTileController(
   val readPorts = (for (pe <- 0 until cfg.peRows;
                        bank <- 0 until cfg.localBanks)
     yield localBufferBuses(pe).readResponses(bank)).toSeq
-  val selectedReadLine = MuxOH(readPortSelect, readPorts.map(_.payload))
+  val selectedReadLine = MuxOH.or(readPortSelect, readPorts.map(_.payload))
   selectedReadValid := (readPortSelect.zip(readPorts).map {
     case (selected, port) => selected && port.valid
   }).reduce(_ || _)
-  selectedReadData := MuxOH(
+  selectedReadData := MuxOH.or(
     (0 until cfg.localWordsPerBank).map(word => outputWord === word),
     (0 until cfg.localWordsPerBank).map { word =>
       selectedReadLine((word + 1) * cfg.accumulatorWidth - 1 downto

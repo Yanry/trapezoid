@@ -74,19 +74,11 @@ class GustavsonRadixKMrnControl(
   io.request.payload.left := io.oldHead
   io.request.payload.right := selectedEntry
 
-  val sameCoordinate = DualModeMrnPolicy.sameCoordinate(
-    io.oldHead.valid,
-    io.oldHead.row,
-    io.oldHead.column,
-    selectedValid,
-    selectedEntry.row,
-    selectedEntry.column)
+  val oldKey = DualModeMrnPolicy.coordinateKey(io.oldHead.row, io.oldHead.column)
+  val selectedKey = DualModeMrnPolicy.coordinateKey(selectedEntry.row, selectedEntry.column)
+  val sameCoordinate = io.oldHead.valid && selectedValid && oldKey === selectedKey
   val oldBeforeRight = io.oldHead.valid && selectedValid &&
-    DualModeMrnPolicy.leftBefore(
-      io.oldHead.row,
-      io.oldHead.column,
-      selectedEntry.row,
-      selectedEntry.column)
+    oldKey < selectedKey
   val consumeLeft = sameCoordinate ||
     (io.oldHead.valid && (!selectedValid || oldBeforeRight))
   val consumeRight = sameCoordinate || (!consumeLeft && selectedValid)

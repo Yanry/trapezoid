@@ -58,7 +58,9 @@ def main():
         else:
             guard = "1'b1"
         statements.append(f"if({guard}) assert(reference_{name}===optimized_{name}) "
-                          f'else $fatal(1,"MRN mismatch: {name}");')
+                          f'else $fatal(1,"MRN mismatch: {name}: old=%h new=%h tag=%h valid0=%b/%b",'
+                          f'reference_{name},optimized_{name},reference_io_output_payload_responseTag,'
+                          'reference_io_output_payload_lanes_0_valid,optimized_io_output_payload_lanes_0_valid);')
     statements += ["if(io_input_valid && reference_io_input_ready) accepted++;",
                    "if(reference_io_output_valid && io_output_ready) retired++;"]
     for port in range(4):

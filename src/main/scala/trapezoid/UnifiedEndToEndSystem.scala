@@ -412,6 +412,15 @@ object CachedTrGtState extends SpinalEnum {
       Finish, WaitDone = newElement()
 }
 
+/** Fields committed atomically for one stationary-A/B-stream descriptor. */
+case class CachedTrGtSourceDescriptor(systemCfg: EndToEndSystemConfig) extends Bundle {
+  val a = GustavsonA(systemCfg.core)
+  val bBaseAddress = UInt(systemCfg.cache.addressWidth bits)
+  val lineCount = UInt(systemCfg.gustavson.lineCountWidth bits)
+  val lineBase = UInt(scala.math.max(1,
+    log2Up(systemCfg.core.localBanks * systemCfg.core.localDepthPerBank)) bits)
+}
+
 /** Aggregates one packed group of CSR A rows for the four temporal TrGT subrows.
   *
   * The row scheduler maps short A rows into disjoint subrows. This adapter
@@ -538,17 +547,27 @@ class CachedTrGtSubrowAdapter(
   val nextExecuteGroup = Reg(Bool()) init False
   val aValid = Vec((0 until groupCount).map(_ =>
     Vec((0 until cfg.macLanes).map(_ => RegInit(False)))))
-  val aStorage = Vec((0 until groupCount).map(_ =>
-    Vec((0 until cfg.macLanes).map(_ => Reg(GustavsonA(cfg))))))
-  val bBaseStorage = Vec((0 until groupCount).map(_ =>
-    Vec((0 until cfg.macLanes).map(_ =>
-      Reg(UInt(cacheCfg.addressWidth bits)) init 0))))
-  val lineCountStorage = Vec((0 until groupCount).map(_ =>
-    Vec((0 until cfg.macLanes).map(_ =>
-      Reg(UInt(gustCfg.lineCountWidth bits)) init 0))))
-  val lineBaseStorage = Vec((0 until groupCount).map(_ =>
-    Vec((0 until cfg.macLanes).map(_ =>
-      Reg(UInt(prefetchSlotWidth bits)) init 0))))
+  val sourceDescriptors = Vec((0 until groupCount).map(_ =>
+    Vec((0 until cfg.macLanes).map { _ =>
+      val record = Reg(CachedTrGtSourceDescriptor(systemCfg))
+      record.bBaseAddress.init(0)
+      record.lineCount.init(0)
+      record.lineBase.init(0)
+      record
+    })))
+  private def descriptorChoices(group: Bool, index: UInt): IndexedSeq[Bool] =
+    (for (context <- 0 until groupCount; source <- 0 until cfg.macLanes)
+      yield group === (if (context == 1) True else False) && index === source).toIndexedSeq
+
+  private def readDescriptor(choices: IndexedSeq[Bool]): CachedTrGtSourceDescriptor = {
+    val selected = CachedTrGtSourceDescriptor(systemCfg)
+    val words = for (context <- 0 until groupCount; source <- 0 until cfg.macLanes)
+      yield sourceDescriptors(context)(source).asBits
+    selected.assignFromBits(MuxOH.or(choices, words))
+    selected
+  }
+  private def readDescriptor(group: Bool, index: UInt): CachedTrGtSourceDescriptor =
+    readDescriptor(descriptorChoices(group, index))
   val groupLineAllocation = Vec((0 until groupCount).map(_ =>
     Reg(UInt(prefetchCountWidth bits)) init 0))
   val currentIndex = Reg(UInt(scanIndexWidth bits)) init 0
@@ -623,37 +642,18 @@ class CachedTrGtSubrowAdapter(
   io.executeGroupState := executeGroup
   io.fillGroupState := fillGroup
 
-  val currentAValid = Bool()
-  val currentA = GustavsonA(cfg)
-  val currentBBase = UInt(cacheCfg.addressWidth bits)
-  val currentLineCount = UInt(gustCfg.lineCountWidth bits)
-  currentAValid := False
-  currentA := GustavsonA(cfg).getZero
-  currentBBase := 0
-  currentLineCount := 0
-  for (index <- 0 until cfg.macLanes) {
-    when(executeGroup === False && currentIndex === index) {
-      currentAValid := aValid(0)(index)
-      currentA := aStorage(0)(index)
-      currentBBase := bBaseStorage(0)(index)
-      currentLineCount := lineCountStorage(0)(index)
-    }
-    when(executeGroup === True && currentIndex === index) {
-      currentAValid := aValid(1)(index)
-      currentA := aStorage(1)(index)
-      currentBBase := bBaseStorage(1)(index)
-      currentLineCount := lineCountStorage(1)(index)
-    }
-  }
+  val currentChoices = descriptorChoices(executeGroup, currentIndex)
+  val currentDescriptor = readDescriptor(currentChoices)
+  val currentValidBits = for (context <- 0 until groupCount; source <- 0 until cfg.macLanes)
+    yield aValid(context)(source)
+  val currentAValid = currentChoices.zip(currentValidBits)
+    .map { case (selected, valid) => selected && valid }.reduce(_ || _)
+  val currentA = currentDescriptor.a
+  val currentBBase = currentDescriptor.bBaseAddress
+  val currentLineCount = currentDescriptor.lineCount
 
   val lineElements = Vec(TrGsB(cfg), gustCfg.elementsPerLine)
-  val currentLineBase = UInt(prefetchSlotWidth bits)
-  currentLineBase := 0
-  for (index <- 0 until cfg.macLanes) {
-    when(currentIndex === index) {
-      currentLineBase := lineBaseStorage(executeGroup.asUInt)(index)
-    }
-  }
+  val currentLineBase = currentDescriptor.lineBase
   val currentPrefetchSlot =
     (currentLineBase + requestIndex.resized).resize(prefetchSlotWidth)
   val currentLineValid = prefetchValid(executeGroup.asUInt)(currentPrefetchSlot)
@@ -737,14 +737,7 @@ class CachedTrGtSubrowAdapter(
     when(loadAChoices(index)) { loadAIndex := index }
   }
   val loadAFound = loadAChoices.orR
-  val loadAElement = GustavsonA(cfg)
-  loadAElement := GustavsonA(cfg).getZero
-  for (index <- 0 until cfg.macLanes) {
-    when(loadAIndex === index) {
-      loadAElement := Mux(aLoadGroup,
-        aStorage(1)(index), aStorage(0)(index))
-    }
-  }
+  val loadAElement = readDescriptor(aLoadGroup, loadAIndex).a
   // Starting the execute group has one-cycle priority over loading the
   // inactive A context. Without this arbitration, start.valid blocks aLoad at
   // the scheduler while background aLoad.valid simultaneously blocks start.
@@ -772,7 +765,7 @@ class CachedTrGtSubrowAdapter(
       Mux(executeGroup, aValid(1)(index), aValid(0)(index)) &&
       !sourceEmitComplete(executeGroup.asUInt)(index)
     pendingSourceRow(index) := Mux(executeGroup,
-      aStorage(1)(index).row, aStorage(0)(index).row)
+      sourceDescriptors(1)(index).a.row, sourceDescriptors(0)(index).a.row)
   }
   val minimumPendingRow = UInt(cfg.coordinateWidth bits)
   minimumPendingRow := 0
@@ -833,14 +826,7 @@ class CachedTrGtSubrowAdapter(
     }
   }
   val backgroundNextAFound = backgroundNextChoices.orR
-  val backgroundLineCount = UInt(gustCfg.lineCountWidth bits)
-  backgroundLineCount := 0
-  for (index <- 0 until cfg.macLanes) {
-    when(backgroundAIndex === index) {
-      backgroundLineCount := Mux(backgroundGroup,
-        lineCountStorage(1)(index), lineCountStorage(0)(index))
-    }
-  }
+  val backgroundLineCount = readDescriptor(backgroundGroup, backgroundAIndex).lineCount
   val backgroundPrefetchInitialize = state =/= CachedTrGtState.Collect &&
     groupReady(backgroundGroup.asUInt) && backgroundAFound &&
     !prefetchActive(backgroundGroup.asUInt)
@@ -865,15 +851,11 @@ class CachedTrGtSubrowAdapter(
       prefetchLineCount(backgroundGroup.asUInt) &&
     backgroundNextAFound &&
     prefetchOccupancy(backgroundGroup.asUInt) < prefetchCapacity
+  val backgroundNextLineCount = readDescriptor(backgroundGroup, backgroundNextAIndex).lineCount
   when(backgroundWindowComplete) {
     prefetchAIndex(backgroundGroup.asUInt) := backgroundNextAIndex
-    for (index <- 0 until cfg.macLanes) {
-      when(backgroundNextAIndex === index) {
-        prefetchLineCount(backgroundGroup.asUInt) :=
-          Mux(backgroundGroup, lineCountStorage(1)(index),
-            lineCountStorage(0)(index))
-      }
-    }
+    prefetchLineCount(backgroundGroup.asUInt) :=
+      backgroundNextLineCount
   }
 
   val currentSubrow = UInt(subrowIndexWidth bits)
@@ -911,6 +893,11 @@ class CachedTrGtSubrowAdapter(
     io.rowCommand.payload.lineCount.resize(prefetchCountWidth)
   val groupStorageOverflow = io.rowCommand.payload.a.valid &&
     fillAllocationEnd > prefetchCapacity
+  val incomingSourceDescriptor = CachedTrGtSourceDescriptor(systemCfg)
+  incomingSourceDescriptor.a := io.rowCommand.payload.a
+  incomingSourceDescriptor.bBaseAddress := io.rowCommand.payload.bBaseAddress
+  incomingSourceDescriptor.lineCount := io.rowCommand.payload.lineCount
+  incomingSourceDescriptor.lineBase := fillAllocationBase.resized
 
   // Keep context retirement and the first descriptor of its reuse on
   // different clock edges.  groupReady is cleared at the WaitDone edge; an
@@ -954,14 +941,7 @@ class CachedTrGtSubrowAdapter(
         for (group <- 0 until groupCount) {
           when(fillGroup === (if (group == 1) True else False)) {
             aValid(group)(io.rowCommand.payload.aIndex) := True
-            aStorage(group)(io.rowCommand.payload.aIndex) :=
-              io.rowCommand.payload.a
-            bBaseStorage(group)(io.rowCommand.payload.aIndex) :=
-              io.rowCommand.payload.bBaseAddress
-            lineCountStorage(group)(io.rowCommand.payload.aIndex) :=
-              io.rowCommand.payload.lineCount
-            lineBaseStorage(group)(io.rowCommand.payload.aIndex) :=
-              fillAllocationBase.resized
+            sourceDescriptors(group)(io.rowCommand.payload.aIndex) := incomingSourceDescriptor
           }
         }
         groupLineAllocation(fillGroup.asUInt) := fillAllocationEnd
@@ -1060,14 +1040,7 @@ class CachedTrGtSubrowAdapter(
   val requestContext = requestGroup.asUInt
   val requestAIndex = prefetchAIndex(requestContext)
   val requestLineIndex = nextRequestIndex(requestContext)(requestAIndex)
-  val requestBaseAddress = UInt(cacheCfg.addressWidth bits)
-  requestBaseAddress := 0
-  for (index <- 0 until cfg.macLanes) {
-    when(requestAIndex === index) {
-      requestBaseAddress := Mux(requestGroup,
-        bBaseStorage(1)(index), bBaseStorage(0)(index))
-    }
-  }
+  val requestBaseAddress = readDescriptor(requestGroup, requestAIndex).bBaseAddress
   io.cacheRequest.valid := !io.clear &&
     (foregroundCanIssue || backgroundCanIssue)
   io.cacheRequest.payload.address :=
@@ -1091,13 +1064,8 @@ class CachedTrGtSubrowAdapter(
   val responseGroup = io.cacheResponse.payload.requestId(
     lineIdWidth + sourceIdWidth)
   val responseContext = responseGroup.asUInt
-  val responseLineBase = UInt(prefetchSlotWidth bits)
-  responseLineBase := 0
-  for (index <- 0 until cfg.macLanes) {
-    when(responseAIndex === index) {
-      responseLineBase := lineBaseStorage(responseContext)(index)
-    }
-  }
+  val responseDescriptor = readDescriptor(responseGroup, responseAIndex)
+  val responseLineBase = responseDescriptor.lineBase
   val responseStorageSlot = (responseLineBase +
     responseLineIndex.resized).resize(prefetchSlotWidth)
   val responseStorageBank = responseStorageSlot(
@@ -1106,13 +1074,7 @@ class CachedTrGtSubrowAdapter(
     prefetchBankAddressWidth - 1 downto 0)
   io.cacheResponse.ready := !io.clear && requestOutstanding.asBits.orR
   when(io.cacheResponse.fire) {
-    val responseLineCount = UInt(gustCfg.lineCountWidth bits)
-    responseLineCount := 0
-    for (index <- 0 until cfg.macLanes) {
-      when(responseAIndex === index) {
-        responseLineCount := lineCountStorage(responseContext)(index)
-      }
-    }
+    val responseLineCount = responseDescriptor.lineCount
     when(io.cacheResponse.payload.error ||
         responseLineIndex >= responseLineCount) {
       memoryErrorReg := True

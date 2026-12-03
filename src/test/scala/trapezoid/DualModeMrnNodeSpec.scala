@@ -1,6 +1,7 @@
 package trapezoid
 
 import org.scalatest.funsuite.AnyFunSuite
+import spinal.core._
 import spinal.core.sim._
 
 class DualModeMrnNodeSpec extends AnyFunSuite {
@@ -8,6 +9,62 @@ class DualModeMrnNodeSpec extends AnyFunSuite {
   private def simConfig = SimConfig.withVerilator
     .addSimulatorFlag("-CFLAGS -std=c++14")
     .addSimulatorFlag("-LDFLAGS -std=c++14")
+
+  test("MRN cell preserves full signed ranges overflow and unsigned coordinate ordering") {
+    import scala.util.Random
+    for (valueWidth <- Seq(32, 72)) {
+      val testCfg = UnifiedEndToEndRtlConfig("small").core.copy(
+        accumulatorWidth = valueWidth, peRows = 1)
+      class CellHarness extends Component {
+        val io = new Bundle {
+          val left = in(MrnNodeEntry(testCfg))
+          val right = in(MrnNodeEntry(testCfg))
+          val result = out(DualModeMrnCellResult(testCfg))
+        }
+        io.result := DualModeMrnCell(testCfg,
+          io.left.valid, io.left.row, io.left.column, io.left.value,
+          io.right.valid, io.right.row, io.right.column, io.right.value)
+      }
+      simConfig.compile(new CellHarness).doSim { dut =>
+        val random = new Random(0x9500 + valueWidth)
+        val modulus = BigInt(1) << valueWidth
+        val sign = modulus >> 1
+        val extremes = Vector(-sign, sign - 1, BigInt(-1), BigInt(0), BigInt(1), -sign + 1)
+        val coordinates = Vector(0, 1, 127, 128, 254, 255)
+        for (cycle <- 0 until 4096) {
+          val leftRow = if (cycle < 216) coordinates(cycle % 6) else random.nextInt(256)
+          val leftColumn = if (cycle < 216) coordinates((cycle / 6) % 6) else random.nextInt(256)
+          val rightRow = if (cycle < 216 || cycle % 3 == 0) leftRow else random.nextInt(256)
+          val rightColumn = if (cycle < 216 || cycle % 3 == 0) leftColumn else random.nextInt(256)
+          def value(index: Int): BigInt = {
+            if (cycle < 216) extremes(index % extremes.size)
+            else BigInt(valueWidth, random) - sign
+          }
+          val leftValue = value(cycle / 4)
+          val rightValue = value(cycle / 24)
+          val leftValid = (cycle & 1) != 0
+          val rightValid = (cycle & 2) != 0
+          dut.io.left.valid #= leftValid
+          dut.io.right.valid #= rightValid
+          dut.io.left.row #= leftRow
+          dut.io.left.column #= leftColumn
+          dut.io.right.row #= rightRow
+          dut.io.right.column #= rightColumn
+          dut.io.left.value #= leftValue
+          dut.io.right.value #= rightValue
+          sleep(1)
+          val same = leftValid && rightValid && leftRow == rightRow && leftColumn == rightColumn
+          val before = leftValid && rightValid &&
+            (leftRow < rightRow || (leftRow == rightRow && leftColumn < rightColumn))
+          val raw = if (same) (leftValue + rightValue) & (modulus - 1) else BigInt(0)
+          val expected = if (raw >= sign) raw - modulus else raw
+          assert(dut.io.result.sameCoordinate.toBoolean == same)
+          assert(dut.io.result.leftBeforeRight.toBoolean == before)
+          assert(dut.io.result.reducedValue.toBigInt == expected)
+        }
+      }
+    }
+  }
 
   test("dual-mode MRN reduces IP coordinates and merges Gustavson streams") {
     simConfig.compile(new DualModeMrnNode(cfg)).doSim { dut =>

@@ -1,6 +1,8 @@
 package trapezoid
 
 import spinal.core.sim._
+import spinal.core._
+import spinal.lib._
 import trapezoid.model.{BitmaskFiber, DenseMatrix, MatrixReference}
 
 import java.nio.charset.StandardCharsets
@@ -15,7 +17,7 @@ object EndToEndCycleSimulation extends App {
     val parts = argument.stripPrefix("--").split("=", 2)
     require(parts.length == 2,
       s"expected --mode=..., --category=..., --samples=..., --sample=..., " +
-        s"--timeout=..., --measurements=..., or --scale=..., got $argument")
+        s"--timeout=..., --measurements=..., --dsp=true|false, or --scale=..., got $argument")
     parts(0) match {
       case "mode" => System.setProperty("trapezoid.bench.mode", parts(1))
       case "category" => System.setProperty("trapezoid.bench.category", parts(1))
@@ -23,6 +25,7 @@ object EndToEndCycleSimulation extends App {
       case "sample" => System.setProperty("trapezoid.bench.sample", parts(1))
       case "timeout" => System.setProperty("trapezoid.bench.timeout", parts(1))
       case "scale" => System.setProperty("trapezoid.bench.scale", parts(1))
+      case "dsp" => System.setProperty("trapezoid.bench.dsp", parts(1))
       case "measurements" => System.setProperty("trapezoid.bench.measurements", parts(1))
       case other => throw new IllegalArgumentException(s"unknown benchmark option $other")
     }
@@ -56,7 +59,7 @@ object EndToEndCycleSimulation extends App {
   private val writeLatencyCycles =
     sys.props.get("trapezoid.bench.writeLatency").map(_.toInt).getOrElse(6)
 
-  private val cfg = if (paperScale) TrapezoidConfig.paper
+  private val baseCfg = if (paperScale) TrapezoidConfig.paper
     else if (scaledPaperWorkload) TrapezoidConfig.paper.copy(peRows = 1)
     else TrapezoidConfig(
       dataWidth = 8,
@@ -73,6 +76,8 @@ object EndToEndCycleSimulation extends App {
       localDepthPerBank = 32,
       responseFifoDepth = 2
     )
+  private val cfg = baseCfg.copy(preferDspMultipliers =
+    sys.props.get("trapezoid.bench.dsp").map(_.toBoolean).getOrElse(false))
   private val tileCfg = TrIpTileConfig(cfg, maxColumns = dimension,
     maxRowsOverride = if (paperScale) dimension else cfg.peRows * cfg.maxFibers)
   private val matrixCfg = TrIpMatrixConfig(tileCfg,
@@ -242,7 +247,8 @@ object EndToEndCycleSimulation extends App {
       cacheMisses: Long,
       usefulMacs: Long,
       checksum: Long,
-      benesCounters: Vector[Long])
+      benesCounters: Vector[Long],
+      handshakeTrace: String)
 
   private val benesCounterNames = Vector("commands", "aCacheHits", "bCacheHits",
     "aFastRoutes", "bFastRoutes", "aSearches", "bSearches", "prepareCycles",
@@ -514,6 +520,18 @@ object EndToEndCycleSimulation extends App {
       var writeRequests = 0L
       var readActiveCycles = 0L
       var writeActiveCycles = 0L
+      val trace = java.security.MessageDigest.getInstance("SHA-256")
+      def tracePort[T <: Data](port: Stream[T]): Unit = {
+        trace.update(if (port.valid.toBoolean) 1.toByte else 0.toByte)
+        trace.update(if (port.ready.toBoolean) 1.toByte else 0.toByte)
+        if (port.valid.toBoolean) {
+          for (field <- port.payload.flatten) {
+            val bytes = field.toBigInt.toByteArray
+            trace.update(bytes.length.toByte)
+            trace.update(bytes)
+          }
+        }
+      }
       dut.io.descriptor.payload.mode #= mode
       dut.io.descriptor.payload.rowCount #= dimension
       dut.io.descriptor.payload.columnCount #= dimension
@@ -577,6 +595,18 @@ object EndToEndCycleSimulation extends App {
         }
 
         sleep(1)
+        tracePort(dut.io.descriptor)
+        tracePort(dut.io.dmaReadRequest)
+        tracePort(dut.io.dmaReadResponse)
+        tracePort(dut.io.dmaWriteRequest)
+        tracePort(dut.io.dmaWriteResponse)
+        for (channel <- 1 until cacheCfg.refillChannelCount) {
+          tracePort(dut.io.extraDmaReadRequests(channel - 1))
+          tracePort(dut.io.extraDmaReadResponses(channel - 1))
+        }
+        trace.update(if (dut.io.busy.toBoolean) 1.toByte else 0.toByte)
+        trace.update(if (dut.io.done.toBoolean) 1.toByte else 0.toByte)
+        trace.update(if (dut.io.error.toBoolean) 1.toByte else 0.toByte)
         val descriptorFire = dut.io.descriptor.valid.toBoolean &&
           dut.io.descriptor.ready.toBoolean
         val readRequestFires = (0 until cacheCfg.refillChannelCount).map {
@@ -719,7 +749,7 @@ object EndToEndCycleSimulation extends App {
         usefulMacs(workload), checksum(observed),
         readBenesCounters().zip(benesStart).map {
           case (after, before) => (after - before) & 0xffffffffL
-        })
+        }, trace.digest().map(byte => f"${byte & 255}%02x").mkString)
     }
 
     for (workload <- selectedWorkloads; mode <- selectedModes) {
@@ -755,12 +785,12 @@ object EndToEndCycleSimulation extends App {
     val header = Vector("category", "sample", "mode", "totalCycles",
       "firstWriteCycles", "readDmaActiveCycles", "writeDmaActiveCycles",
       "readRequests", "writeRequests", "cacheHits", "cacheMisses",
-      "usefulMacs", "checksum") ++ benesCounterNames
+      "usefulMacs", "checksum") ++ benesCounterNames :+ "handshakeTrace"
     val rows = measurements.map { m =>
       (Vector[Any](m.category.name, m.sample, m.mode, m.totalCycles,
         m.firstWriteCycles, m.readDmaActiveCycles, m.writeDmaActiveCycles,
         m.readRequests, m.writeRequests, m.cacheHits, m.cacheMisses,
-        m.usefulMacs, m.checksum) ++ m.benesCounters).mkString(",")
+        m.usefulMacs, m.checksum) ++ m.benesCounters :+ m.handshakeTrace).mkString(",")
     }
     Files.write(path, (header.mkString(",") + "\n" + rows.mkString("\n") + "\n")
       .getBytes(StandardCharsets.UTF_8))

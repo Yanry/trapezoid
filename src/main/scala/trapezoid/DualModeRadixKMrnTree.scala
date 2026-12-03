@@ -114,11 +114,11 @@ class DualModeRadixKMrnTree(cfg: TrapezoidConfig) extends Component {
 
   val selectedHead = selectLevels(radixLevels)(0)
   val equalHeads = Bits(sourceCount bits)
+  val selectedKey = DualModeMrnPolicy.coordinateKey(selectedHead.row, selectedHead.column)
   equalHeads := 0
   for (source <- 0 until sourceCount) {
     equalHeads(source) := remaining(source) && selectedHead.valid &&
-      heads(source).row === selectedHead.row &&
-      heads(source).column === selectedHead.column
+      DualModeMrnPolicy.coordinateKey(heads(source).row, heads(source).column) === selectedKey
   }
 
   val mergedHead = PERowReducedProduct(cfg)

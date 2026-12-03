@@ -171,6 +171,9 @@ case class DualModeMrnResponse(cfg: TrapezoidConfig) extends Bundle {
 }
 
 object DualModeMrnPolicy {
+  def coordinateKey(row: UInt, column: UInt): UInt =
+    (row.asBits ## column.asBits).asUInt
+
   def sameCoordinate(
       leftValid: Bool,
       leftRow: UInt,
@@ -178,16 +181,15 @@ object DualModeMrnPolicy {
       rightValid: Bool,
       rightRow: UInt,
       rightColumn: UInt
-  ): Bool = leftValid && rightValid && leftRow === rightRow &&
-    leftColumn === rightColumn
+  ): Bool = leftValid && rightValid &&
+    coordinateKey(leftRow, leftColumn) === coordinateKey(rightRow, rightColumn)
 
   def leftBefore(
       leftRow: UInt,
       leftColumn: UInt,
       rightRow: UInt,
       rightColumn: UInt
-  ): Bool = leftRow < rightRow ||
-    (leftRow === rightRow && leftColumn < rightColumn)
+  ): Bool = coordinateKey(leftRow, leftColumn) < coordinateKey(rightRow, rightColumn)
 }
 
 case class DualModeMrnCellResult(cfg: TrapezoidConfig) extends Bundle {
@@ -210,15 +212,13 @@ object DualModeMrnCell {
   ): DualModeMrnCellResult = {
     val result = DualModeMrnCellResult(cfg)
     val bothValid = leftValid && rightValid
-    result.sameCoordinate := DualModeMrnPolicy.sameCoordinate(
-      leftValid, leftRow, leftColumn, rightValid, rightRow, rightColumn)
-    result.leftBeforeRight := bothValid &&
-      DualModeMrnPolicy.leftBefore(leftRow, leftColumn, rightRow, rightColumn)
-    val gatedLeft = Mux(result.sameCoordinate, leftValue,
+    val leftKey = DualModeMrnPolicy.coordinateKey(leftRow, leftColumn)
+    val rightKey = DualModeMrnPolicy.coordinateKey(rightRow, rightColumn)
+    result.sameCoordinate := bothValid && leftKey === rightKey
+    result.leftBeforeRight := bothValid && leftKey < rightKey
+    val sum = (leftValue + rightValue).resize(cfg.accumulatorWidth)
+    result.reducedValue := Mux(result.sameCoordinate, sum,
       S(0, cfg.accumulatorWidth bits))
-    val gatedRight = Mux(result.sameCoordinate, rightValue,
-      S(0, cfg.accumulatorWidth bits))
-    result.reducedValue := (gatedLeft + gatedRight).resize(cfg.accumulatorWidth)
     result
   }
 

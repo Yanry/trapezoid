@@ -227,6 +227,8 @@ PE row 在 MAC 后为不同 mode 组织结果：
 
 12-02 仅精简可重建的 metadata：保留 head/tail 的坐标、值、destination bank/word；边界 valid 由 `count != 0` 产生，删掉未消费的边界 `segmentStart`，并让 control memory 直接使用 `reduction.mrnProfile`，不再寄存第二份 profile。count 按该 link 的实际 subtree capacity 编码，16-lane 的四级输出分别为 2/3/4/5 bit，入口每叶为 1 bit；求和前显式扩展，根节点仍能表示 0..16。没有关闭 programming port、改变 routeShift、删减 arithmetic node 或增加搜索 head/tail 的逻辑，四级 elastic register 和 temporal 仲裁不变。
 
+12-04 的面积优化将每个 node 的右侧数据路由改为 `MrnRightChildRoute`：宽度为 `2C` 的子树只有 `C` 个不同的 right-child 数据源，先在 `C` 条 lane 上按 shift 低位循环路由，再用共享阈值译码屏蔽越界输出。它实现与原来的 `[C 个零, C 个右数据]` 左移完全相同的结果，包含任意合法 mapper shift；没有限制为自然 compact shift。细节及验证见 9.4，四级/七级 elastic register、`N-1` 算术 node 和 temporal 仲裁保持不变。
+
 空间 node policy 也与数据比较分离。mapper/controller 选择的 `TrapezoidDataflow` 在 MRN 入口先转换成 `SpatialMrnProfile.IpReduction` 或 `OrderedMerge`，并作为 `mrnProfile` 随 `PERowReductionPayload` 穿过共享 MRN，而不是在树入口再次从 mode 猜测。每一级 `SpatialMrnControlMemory` 按 global node ID 为每个物理 node 保存两个 profile word，并输出独立的 `SpatialMrnNodeConfig`。配置字段现在包括 `mode`、`reduceOnEqual`、`checkOrdered`、`subtreeBase/subtreeLength`、`routeMode/routeShift` 和 `temporalEnable/temporalOwner`。`SpatialMrnControlWrite` 提供串行 programming port；该端口已经从 `DualModeMrnTree` 提升到 `TrapezoidPERow`、`ModeSharedTileController` 和 `UnifiedEndToEndSystem`，因此系统控制面可以按 `profile + level + node` 写入 layer 配置。
 
 control store 使用每物理 node、每 profile 一份的分布式配置寄存器，而不是一个带 `N-1` 个异步读口的集中 RAM；执行时所有 node 可同时读取自己的静态 word，编程时每拍更新一个地址。尚未写入的 word 通过 `programmedValid` 选择原来的 IP/ordered-merge 默认配置，因此现有测试和启动流程保持兼容。`nodeMode` 现在实际参与空间节点选择：`IpReduce` 和 `OrderedMerge` 共用同一个 arithmetic node，但只有 `OrderedMerge` 节点执行有序性检查；`reduceOnEqual` 决定是否在相等边界执行一次加法并删除重复 head。编程配置只能启停与该 node 固定物理范围一致的 subtree；`subtreeBase` 不匹配、`subtreeLength` 不是 0 或物理 capacity、route shift 越界、非法 route mode、以及 temporal owner 与物理端口不匹配都会汇入 response `overflow`。这建立了 mapper 配置和硬件拓扑之间的可检查边界，但还不能重新连接任意 child 或把任意 temporal port 动态接到任意 node。坐标是否相同仍必须由 comparator 在运行时判断，因为这是稀疏数据相关事件，不能由 mapper 静态决定。
@@ -260,6 +262,8 @@ buffer 分为三类：
 3. **Gustavson FIFO/accumulator**：保存待处理的 B 元素、row/column 坐标和跨命令部分和。TrGT 使用两个交替的有序流 buffer，并通过 temporal port 0 合并旧 entry 与 PE response；TrGS 的四个 SRAM bank 使用四个 temporal port 并行完成 RMW。旧流读端有 head/lookahead 两项队列和同步 SRAM 返回旁路，能够把一次 old read、一次 merge/write 和下一次 old read 重叠。旧的全关联 compare-all/shift-all 插入网络已不在 streaming 主路径。
 
 `BankedLocalBuffer` 已替换为带 byte mask、同步读延迟的 SRAM BlackBox。它的 bank/line 结构影响 TrGt/TrGs 的访问和命令分组，但它不是 global cache，也不负责完整矩阵的 DMA refill。BlackBox 当前提供可仿真行为模型；映射到具体 ASIC SRAM compiler 或 FPGA BRAM/URAM 仍需后端约束。
+
+TrGT 适配器的 **B-line 预取存储**另由 `TrGtPrefetchLineRam` 实现，不能与上述四 bank local buffer 或 Gustavson partial buffer 混淆。small 原来是两个 group、每组四块 `128-bit × 32` RAM，现在每个适配器合并为一个 `128-bit × 256` 的同步 1R/1W SRAM，使用 `RAM_STYLE=block` 提示。原有 valid 位图、group 生命周期和读完成标记保持独立，切换/清空 group 不清数据 RAM；每拍仍可同时读一条旧 line、写入一条 refill，读延迟一拍，没有新增输出寄存器。
 
 ### 4.7 Cache
 
@@ -788,11 +792,59 @@ sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=smal
 
 实际面积比较仍使用 9.2 的 `scripts/synth-unified-fpga.tcl`，分别令 `FPGA_RTL_DIR` 指向 `target/area-v095-before`、`generated-unified-small`、`target/area-v096-dsp`，并使用三个不同的 `FPGA_OUT`。固定实际部署的器件、Vivado 版本、原时钟周期和其余实现约束；不要直接把脚本默认 10 ns 当作原部署时钟。先比较 Total/Logic LUT、LUTRAM、FF、BRAM、DSP，再检查相同时钟下 routed WNS。本地没有 Vivado、routed DCP 或板卡连接，尚不能报告本轮 LUT 净减少量、DSP 实际映射或上板频率。
 
+## 9.4 v0.96 基线：合并预取 RAM、缩减 MRN 路由（2026-12-04）
+
+基线为 `1112340`（v0.96）。本次保存并校验了上一轮验证的 RTL 和源码 SHA-256，基线 RTL 位于 `target/area-v097-before`。用户提供的 MRN 四行约 44447 LUT 仅用于热点定位，本地没有对应 routed DCP 或 Vivado；以下记录结构改动和行为验证，不能作为新的 LUT/频率实测结果。
+
+**TrGT 预取 RAM 合并。** `CachedTrGtSubrowAdapter` 原来的 `2 × 4` 块预取 RAM，每拍只选中一个读端和一个写端。新增 `TrGtPrefetchLineRam.scala`，将两个 group 共 `2 × localBanks × localDepthPerBank` 条 line 保存在一份同步 1R/1W `TrapezoidSyncSram`，移除八路读数据选择和分 RAM 写使能译码。small 为 `128 × 256`，容量仍是 32768 bit/adapter；不是用缩减容量换面积。32-depth 时地址就是 `{group, slot}`，其中 slot 原有高位表示 bank、低位表示 bank 内 word；非二次幂 depth 则显式使用 `(group * banks + bank) * bankDepth + word`，保持原 bank/word 布局，不把合法地址重新解释成另一个槽。
+
+不改变 `prefetchReadEnable`、`prefetchReadValid`、group/bank/slot ownership、valid 位图、response ID、refill 接受条件、FSM、仲裁或 FIFO。原来的数据读是一拍 `readSync`，新 SRAM 同样一拍读、无读使能时输出保持、同址同时读写返回旧值。读写使用不同端口，可以与下一 group 的 refill 同拍发生。`clear` 和 group 回收仍只清控制与有效位，不清数据 RAM。
+
+**MRN 半宽数据路由。** 设 right child 有 `C` 条 entry，父 subtree 有 `2C` 条 lane，shift 为 `s`。旧路由在 `[0…0, right[0]…right[C-1]]` 上执行零填充左移，因此位置 `p` 对应的源为：
+
+```text
+r = p + s - C
+0 <= r < C：使用 right[r] 的数据与 valid
+其他情况：输出零
+```
+
+新的 `MrnRightChildRoute.scala` 使用 `C` 条 lane 的循环路由：第 `j` 层在当前项与 `(index + 2^j) mod C` 项间选择，使用 `s[j]` 控制。得到 `right[(p+s) mod C]` 后，用完整的 `0 <= p+s-C < C` 条件屏蔽回绕项。该条件转换为对同一个 shift 的常数阈值比较，跨输出复用，不引入每个输出位置的动态地址加法器。相等 head 仍只清 valid，数据字段保持原值；最后输出选择仍按原规则清零越界项。
+
+所以所有 `s=0…2C-1` 都保持定义，包括 mapper 自定义 shift、空 child、禁用 node、反压时的 payload 和有效响应中的无效 lane 字段。该改动不改变 count/head/tail、programming port、reduction/temporal node 或流水级。例如根 subtree 宽 16 时，循环数据网络只处理 8 项、3 层；旧源码路由处理 16 项、4 层。这个比较只说明源码网络的结构规模，新增边界屏蔽和旧综合器对常量分支的裁剪都必须计入实际 PPA，不能据此给出 LUT 节省百分比。
+
+**small 位宽暂不收缩。** 数学上，规范的 16×16 INT8 矩阵若每个 K 只出现一次，最多 16 个乘积之和位于 `[-260096, 262144]`，20-bit signed 足够，坐标 0…15 也只需 4 bit。但现有外部 CSR 数据记录允许完整 8-bit K/column，尚未在所有入口拒绝重复 K、重复坐标及超范围字段；temporal MRN 接口仍接受任意 32-bit partial，mapper 可编程配置也属于当前接口契约。tile 尺寸限制不是这些数据范围的证明。因此本轮保留完整 8/32/72-bit 接口和内部数值，不直接修改全局 `accumulatorWidth`。若下一轮启用 bounded-small 变体，需要独立且可检查的输入契约、边界适配，并证明 retry 只提交一次、跨 K-tile 总项数和 temporal partial 的来源；不能靠截位让越界数据静默回绕。
+
+验证入口：
+
+```bash
+sbt -batch 'testOnly trapezoid.PrefetchAndMrnRouteEquivalenceSpec trapezoid.CachedTrGtPingPongSpec trapezoid.TrIpRouteRetrySpec trapezoid.DualModeMrnNodeSpec trapezoid.TrapezoidPERowSpec trapezoid.DualModeRadixKMrnSpec'
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=small --samples=3 --measurements=target/area-v097-after.csv'
+python3 scripts/compare-cycle-measurements.py \
+  --before target/area-v096-after.csv --after target/area-v097-after.csv \
+  --output target/area-v097-comparison.json
+python3 scripts/compare-mrn-rtl.py \
+  --before target/area-v097-before/UnifiedEndToEndSystem.v \
+  --after generated-unified-small/UnifiedEndToEndSystem.v \
+  --output target/mrn-v097-comparison
+```
+
+`PrefetchAndMrnRouteEquivalenceSpec` 是本轮新增测试。RAM 对照同时驱动旧八块 `readSync` 模型、新合并 SRAM 和软件 scoreboard，先写满所有槽位，再执行 4096 拍读写，覆盖两个 group、所有 bank、无读保持、同址冲突和跨 group 同拍读写；另外以 depth=6 验证非二次幂 bank 地址映射。路由测试使用 C=1/2/4/8/64，穷举全部 shift 和 dropHead，给输入任意 valid、坐标、目的地和值，逐项对照零填充模型，包含无效项的数据字段。
+
+本轮还修正 `CachedTrGtPingPongSpec` dense-stream 用例的启动时序：先等待复位完成，再提交和采集 stream。原测试偶尔在复位前将随机初始化的 `result.valid` 记为额外结果；修复仅增加测试开始时的等待，不修改硬件复位，不过滤已开始测试的结果，不放宽原有 256 个结果的顺序、数值或完成条件断言。
+
+本轮定向回归的 31 个不同用例全部通过：其中初轮有 30 项通过，修正上述测试启动问题后重跑 RAM/route/双 group 的 4 项并全部通过。包含 128-lane 共享 radix-K MRN、32/72-bit 极值、四 mode、随机反压、PE 流水延迟、无解 B 多播拆批及第二个 K tile 的完整结果。`target/mrn-v097-comparison/simulation.log` 记录 12000 周期的新旧 MRN 对照通过：4332 次空间接受、4327 次空间输出和 3622 次 temporal 输出；复位/结束时在途项也按相同规则处理，所有有效响应字段和握手逐拍一致。
+
+small 端到端实测完成 **72 个 case（6 类 × 4 mode × 3 sample）**，全部矩阵校验通过。相对 v0.96 的 26 个 CSV 字段逐项相同，包括 `handshakeTrace`，增加周期的 case 为 **0**；两份 CSV 的 SHA-256 均为 `72928cfd8b129f75b9d2e6337f4602674685327604d161fbd1dc89815bfe7f28`。周期均值继续使用 9.2 的表，没有减少 FIFO 或改变计时边界。原始记录和对照报告为 `target/area-v096-after.csv`、`target/area-v097-after.csv`、`target/area-v097-comparison.json`。
+
+部署已重新生成至 `generated-unified-small`，与 `target/area-v097-after` 的已验证 RTL 逐字节相同；Beneš 求解器和 SRAM dependency 文件与 v0.96 相同。顶层 Verilator lint 无 error，保留 70 条位宽/常量比较 warning（`-Wno-fatal`）。生成代码确认四个适配器分别使用一块 `WIDTH=128/DEPTH=256/RAM_STYLE=block` SRAM，四行共享 PE、八个并行 Beneš solver 和各 FIFO 深度保持。部署与源码校验值、周期对照和结构参数记录于 `target/area-v097-deployment-manifest.json`；这是当前工作区候选版本，没有新建 v0.97 Git tag 或提交。
+
+默认部署生成命令仍是 `sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=small'`，综合须同时读取同目录的顶层 `.v`、`TrapezoidSram.v` 和 `TrapezoidBenesRouteControl.sv`。面积对照使用 `scripts/synth-unified-fpga.tcl`，分别将 `FPGA_RTL_DIR` 指向 `target/area-v097-before` 和 `generated-unified-small`；固定原器件、时钟、Vivado 版本和完整部署约束，再比较 LUT/FF/BRAM/WNS。BRAM 提示不是实际映射结果，功能仿真周期不变也不等于布线频率已通过。
+
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 
 按优先级建议：
 
-1. 将 TrGT descriptor/cursor/valid/completion 控制面、K 路 virtual FIFO 和现有 B group `readSync` memory 映射到目标工艺的同步 SRAM/elastic queue BlackBox；增加多 request issue，使 background group 的整组预取能真正与 execute group steady-state 重叠。
+1. TrGT B-line 数据已合并为同步 1R/1W SRAM BlackBox，下一步在固定周期约束下测量 BRAM 和读数据 mux 的实际收益；descriptor/cursor/valid/completion 控制面及 K 路 virtual FIFO 仍需分别分析访问模式。若另行增加多 request issue，必须同时重新评估端口数，不能让当前单写口变成丢响应的瓶颈。
 2. 在现有可回溯 Benes solver 上测量 component/子网搜索代价，先完成目标 FPGA 的综合与时序验证，再评估更小的逐步 build datapath、route cache 容量和多 context pipeline。任何吞吐优化都必须保留连通分量方向重试、无解响应退休和 A/B 命令对齐语义；不能把普通 metadata 延迟链当成求解逻辑本身已达到 II=1。
 3. 在已经贯穿 Unified 顶层的 MRN programming port 上实现软件可见 CSR address map、busy/error/status、layer descriptor loader 和 mapper 配置生成器；增加配置 legality/readback 测试，并决定采用当前分布式 active words，还是采用紧凑 backing SRAM 加逐 layer shadow load。随后综合比较旧 769-cell prefix scan、新 127-node tree 在 control store、head/tail metadata register、switch mux、面积、关键路径和 switching activity 上的净变化。
 4. 在已完成长期 `groupId/sourceId` B stream、四端口 MRN 算术复用、同步 SRAM/elastic head queue 和 tagged multi-outstanding 的基础上，把当前组合式跨 subrow head barrier 流水化，并评估是否能让相邻 packed group 在不破坏 output-row 顺序时共享 temporal partial 生命周期。再把 TrGS 的 slot/replay/output 控制统一到同一套长期 merge-control，并统一 standalone 与 mode-shared 路径。

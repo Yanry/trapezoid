@@ -77,7 +77,6 @@ class DualModeMrnLevel(
   private val subtreeCapacity = childCapacity * 2
   private val nodeCount = cfg.macLanes / subtreeCapacity
   private val countWidth = log2Up(cfg.macLanes + 1)
-  private val routeStageCount = log2Up(subtreeCapacity)
   require(nodeCount >= 1)
   require(temporalPortPositions.values.forall(position =>
     position >= 0 && position < nodeCount))
@@ -268,42 +267,10 @@ class DualModeMrnLevel(
       }
     }
 
-    // Put the right child in the upper half, suppress a coalesced head, then
-    // route it through log2(subtreeCapacity) fixed-distance 2:1 switch stages.
-    // The selected shift is childCapacity-leftCount (+1 when rightHead was
-    // reduced), so the surviving right entries land immediately after left.
-    val rightRouteStages = Array.fill(routeStageCount + 1)(
-      Vec(PERowReducedProduct(cfg), subtreeCapacity))
-    for (position <- 0 until subtreeCapacity) {
-      if (position < childCapacity) {
-        rightRouteStages(0)(position) := PERowReducedProduct(cfg).getZero
-      } else {
-        val rightPosition = position - childCapacity
-        rightRouteStages(0)(position) := rightEntries(rightPosition)
-        if (rightPosition == 0) {
-          when(control.reduceBoundary) {
-            rightRouteStages(0)(position).valid := False
-          }
-        }
-      }
-    }
-    for (routeStage <- 0 until routeStageCount) {
-      val distance = 1 << routeStage
-      for (position <- 0 until subtreeCapacity) {
-        rightRouteStages(routeStage + 1)(position) :=
-          rightRouteStages(routeStage)(position)
-        when(control.rightShift(routeStage)) {
-          if (position + distance < subtreeCapacity) {
-            rightRouteStages(routeStage + 1)(position) :=
-              rightRouteStages(routeStage)(position + distance)
-          } else {
-            rightRouteStages(routeStage + 1)(position) :=
-              PERowReducedProduct(cfg).getZero
-          }
-        }
-      }
-    }
-    val routedRight = rightRouteStages.last
+    // C unique right-child sources suffice for 2C output positions. The
+    // range mask preserves zero fill for every legal programmed shift.
+    val routedRight = MrnRightChildRoute(cfg, rightEntries.toSeq,
+      control.rightShift, control.reduceBoundary)
     val leftLastPosition = (control.leftCount - 1).resize(countWidth)
     val reducedData = PERowMrnBoundary(cfg)
     reducedData.assignEntry(reducedBoundary)

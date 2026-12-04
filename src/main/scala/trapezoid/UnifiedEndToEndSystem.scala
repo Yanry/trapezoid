@@ -601,22 +601,19 @@ class CachedTrGtSubrowAdapter(
     Reg(UInt(prefetchCountWidth bits)) init 0))
   val prefetchValid = Vec((0 until groupCount).map(_ =>
     Vec((0 until prefetchCapacity).map(_ => RegInit(False)))))
-  // B lines are physically banked by the local-buffer bank index. The valid
-  // bitmap remains register state because a group reset invalidates all slots
-  // without spending a cycle writing the data SRAM. Data is read through an
-  // explicit synchronous port so a line cannot be consumed in the same cycle
-  // in which its refill becomes valid.
-  val prefetchDataMem = Array.fill(groupCount, cfg.localBanks) {
-    Mem(Bits(cacheCfg.lineWidth bits), cfg.localDepthPerBank)
-  }
+  // Only one line is read and one refill committed each cycle, across all
+  // banks/groups. Keep validity and ownership independent of the data RAM.
+  val prefetchDataMem = new TrGtPrefetchLineRam(cacheCfg.lineWidth,
+    cfg.localBanks, cfg.localDepthPerBank)
+  prefetchDataMem.io.writeEnable := False
+  prefetchDataMem.io.writeGroup := False
+  prefetchDataMem.io.writeSlot := 0
+  prefetchDataMem.io.writeData := io.cacheResponse.payload.data
   val prefetchReadValid = RegInit(False)
   val prefetchReadGroup = Reg(Bool()) init False
   private val prefetchBankIndexWidth = scala.math.max(1, log2Up(cfg.localBanks))
   val prefetchReadBank = Reg(UInt(prefetchBankIndexWidth bits)) init 0
   val prefetchReadSlot = Reg(UInt(prefetchSlotWidth bits)) init 0
-  val prefetchReadData = Array.fill(groupCount, cfg.localBanks) {
-    Bits(cacheCfg.lineWidth bits)
-  }
   val elementCursor = Reg(UInt(elementIndexWidth bits)) init 0
   val doneReg = RegInit(False)
   val overflowReg = RegInit(False)
@@ -659,29 +656,16 @@ class CachedTrGtSubrowAdapter(
   val currentLineValid = prefetchValid(executeGroup.asUInt)(currentPrefetchSlot)
   val currentLineBank = currentPrefetchSlot(
     prefetchSlotWidth - 1 downto prefetchBankAddressWidth)
-  val currentLineAddress = currentPrefetchSlot(
-    prefetchBankAddressWidth - 1 downto 0)
   val currentLineDataReady = prefetchReadValid && currentLineValid &&
     prefetchReadGroup === executeGroup &&
     prefetchReadBank === currentLineBank &&
     prefetchReadSlot === currentPrefetchSlot
-  val currentLineData = Bits(cacheCfg.lineWidth bits)
-  currentLineData := 0
-  for (group <- 0 until groupCount; bank <- 0 until cfg.localBanks) {
-    when(prefetchReadGroup === (if (group == 1) True else False) &&
-        prefetchReadBank === bank) {
-      currentLineData := prefetchReadData(group)(bank)
-    }
-  }
+  val currentLineData = prefetchDataMem.io.readData
   val prefetchReadEnable = state === CachedTrGtState.RequestLine &&
     currentLineValid && !currentLineDataReady
-  for (group <- 0 until groupCount; bank <- 0 until cfg.localBanks) {
-    prefetchReadData(group)(bank) := prefetchDataMem(group)(bank).readSync(
-      currentLineAddress,
-      prefetchReadEnable &&
-        executeGroup === (if (group == 1) True else False) &&
-        currentLineBank === bank)
-  }
+  prefetchDataMem.io.readEnable := prefetchReadEnable
+  prefetchDataMem.io.readGroup := executeGroup
+  prefetchDataMem.io.readSlot := currentPrefetchSlot
   when(prefetchReadEnable) {
     prefetchReadValid := True
     prefetchReadGroup := executeGroup
@@ -1068,10 +1052,6 @@ class CachedTrGtSubrowAdapter(
   val responseLineBase = responseDescriptor.lineBase
   val responseStorageSlot = (responseLineBase +
     responseLineIndex.resized).resize(prefetchSlotWidth)
-  val responseStorageBank = responseStorageSlot(
-    prefetchSlotWidth - 1 downto prefetchBankAddressWidth)
-  val responseStorageAddress = responseStorageSlot(
-    prefetchBankAddressWidth - 1 downto 0)
   io.cacheResponse.ready := !io.clear && requestOutstanding.asBits.orR
   when(io.cacheResponse.fire) {
     val responseLineCount = responseDescriptor.lineCount
@@ -1080,13 +1060,9 @@ class CachedTrGtSubrowAdapter(
       memoryErrorReg := True
       state := CachedTrGtState.Finish
     } otherwise {
-      for (group <- 0 until groupCount; bank <- 0 until cfg.localBanks) {
-        when(responseGroup === (if (group == 1) True else False) &&
-            responseStorageBank === bank) {
-          prefetchDataMem(group)(bank).write(responseStorageAddress,
-            io.cacheResponse.payload.data)
-        }
-      }
+      prefetchDataMem.io.writeEnable := True
+      prefetchDataMem.io.writeGroup := responseGroup
+      prefetchDataMem.io.writeSlot := responseStorageSlot
       prefetchValid(responseContext)(responseStorageSlot) := True
       when(prefetchReadValid && prefetchReadGroup === responseGroup &&
           prefetchReadSlot === responseStorageSlot) {

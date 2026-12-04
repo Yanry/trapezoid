@@ -286,6 +286,9 @@ class CachedTrGtPingPongSpec extends AnyFunSuite {
       dut.io.cacheResponse.valid #= false
       dut.io.result.ready #= true
 
+      // forkStimulus applies the reset asynchronously at simulation startup.
+      // Do not record uninitialized output-valid bits before reset completes.
+      dut.clockDomain.waitSampling(10)
       val pending = mutable.Queue.empty[(Int, Int)]
       fork {
         while (true) {

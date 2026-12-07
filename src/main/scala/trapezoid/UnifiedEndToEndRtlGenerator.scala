@@ -27,9 +27,11 @@ object UnifiedEndToEndRtlConfig {
       s"unknown scale $other; expected small, scaled-paper, or paper")
   }
 
-  def apply(scale: String, preferDspMultipliers: Boolean = false): EndToEndSystemConfig = {
+  def apply(scale: String, preferDspMultipliers: Boolean = false,
+      useBenesDistribution: Boolean = false): EndToEndSystemConfig = {
     val (sizedCore, dimension) = core(scale)
-    val cfg = sizedCore.copy(preferDspMultipliers = preferDspMultipliers)
+    val cfg = sizedCore.copy(preferDspMultipliers = preferDspMultipliers,
+      useBenesDistribution = useBenesDistribution)
     val paperScale = scale == "paper"
     val scaledPaper = scale == "scaled-paper"
     val tileCfg = TrIpTileConfig(
@@ -98,8 +100,12 @@ object GenerateUnifiedEndToEndSystem extends App {
     "output", s"generated-unified-$scale")).toAbsolutePath.normalize()
   private val dspOption = options.getOrElse("dsp", "false")
   require(Set("true", "false").contains(dspOption), "--dsp must be true or false")
+  private val distribution = options.getOrElse("distribution", "crossbar")
+  require(Set("crossbar", "benes").contains(distribution),
+    "--distribution must be crossbar or benes")
   private val systemCfg = UnifiedEndToEndRtlConfig(scale,
-    preferDspMultipliers = dspOption.toBoolean)
+    preferDspMultipliers = dspOption.toBoolean,
+    useBenesDistribution = distribution == "benes")
 
   Files.createDirectories(outputDirectory)
   SpinalConfig(
@@ -124,6 +130,7 @@ object GenerateUnifiedEndToEndSystem extends App {
 
   println(s"Generated unified four-mode RTL ($scale) in $outputDirectory")
   println("Top module: UnifiedEndToEndSystem")
+  println(s"Operand distribution: $distribution")
   println(s"Shared array: ${systemCfg.core.peRows} PE rows x " +
     s"${systemCfg.core.macLanes} MAC lanes")
 }

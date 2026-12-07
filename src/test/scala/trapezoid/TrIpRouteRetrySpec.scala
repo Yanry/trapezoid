@@ -8,11 +8,12 @@ import trapezoid.model.{BitmaskFiber, DenseMatrix, MatrixReference}
 import scala.collection.mutable
 
 class TrIpRouteRetrySpec extends AnyFunSuite {
+  protected def useBenesDistribution: Boolean = true
   private val cfg = TrapezoidConfig(
     dataWidth = 8, accumulatorWidth = 32, coordinateWidth = 8,
     fiberWidth = 8, maxFibers = 2, macLanes = 16,
     cacheLineWords = 4, outputLanes = 4, peRows = 4,
-    localDepthPerBank = 32)
+    localDepthPerBank = 32, useBenesDistribution = useBenesDistribution)
   private val tileCfg = TrIpTileConfig(cfg, maxColumns = 8)
 
   private def simConfig = SimConfig.withVerilator
@@ -172,7 +173,7 @@ class TrIpRouteRetrySpec extends AnyFunSuite {
         val observed = collect(dut)
         assert(observed == expected)
         assert(observed((6, 0)) == -14)
-        assert(dut.io.routeRetryCount.toLong > 0)
+        assert((dut.io.routeRetryCount.toLong > 0) == useBenesDistribution)
         assert(!dut.io.awaitingKTile.toBoolean)
       }
     }
@@ -362,7 +363,7 @@ class TrIpRouteRetrySpec extends AnyFunSuite {
       dut.clockDomain.forkStimulus(10)
       val (a, b) = systemMatrices
       runSystem(dut, a, b, expectError = false)
-      assert(dut.sharedTile.trip.io.routeRetryCount.toLong > 0)
+      assert((dut.sharedTile.trip.io.routeRetryCount.toLong > 0) == useBenesDistribution)
     }
   }
 
@@ -401,4 +402,9 @@ class TrIpRouteRetrySpec extends AnyFunSuite {
       assert(dut.io.routeRetryCount.toLong == 0)
     }
   }
+}
+
+/** Unroutable Beneš patterns succeed directly; injected errors still retry. */
+class CrossbarRouteRetrySpec extends TrIpRouteRetrySpec {
+  override protected def useBenesDistribution: Boolean = false
 }

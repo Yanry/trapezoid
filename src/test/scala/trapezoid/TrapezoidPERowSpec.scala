@@ -5,6 +5,7 @@ import spinal.core._
 import spinal.core.sim._
 
 class TrapezoidPERowSpec extends AnyFunSuite {
+  protected def useBenesDistribution: Boolean = true
   private val cfg = TrapezoidConfig(
     dataWidth = 8,
     accumulatorWidth = 24,
@@ -15,7 +16,8 @@ class TrapezoidPERowSpec extends AnyFunSuite {
     cacheLineWords = 4,
     outputLanes = 4,
     peRows = 1,
-    localDepthPerBank = 8
+    localDepthPerBank = 8,
+    useBenesDistribution = useBenesDistribution
   )
 
   // SpinalHDL 1.7 predates Verilator 5, whose runtime now requires C++14.
@@ -69,6 +71,8 @@ class TrapezoidPERowSpec extends AnyFunSuite {
       dut.io.command.payload.gustavson.b(entry).column #= 0
       dut.io.command.payload.gustavson.b(entry).value #= 0
     }
+    // Keep traffic inactive until forkStimulus has completed startup reset.
+    dut.clockDomain.waitSampling(10)
   }
 
   test("PE-row level-zero MRN cell serves temporal Gustavson merges") {
@@ -116,9 +120,11 @@ class TrapezoidPERowSpec extends AnyFunSuite {
 
   private def issue(dut: TrapezoidPERow): Unit = {
     dut.io.command.valid #= true
+    sleep(1)
     while (!dut.io.command.ready.toBoolean) dut.clockDomain.waitSampling()
     dut.clockDomain.waitSampling()
     dut.io.command.valid #= false
+    sleep(1)
     while (!dut.io.response.valid.toBoolean) dut.clockDomain.waitSampling()
   }
 
@@ -364,13 +370,13 @@ class TrapezoidPERowSpec extends AnyFunSuite {
         cycle += 1
       }
       assert(sent == commands.size && received == commands.size)
-      assert(dut.io.controlPrepareCycles.toLong > 0)
+      assert((dut.io.controlPrepareCycles.toLong > 0) == useBenesDistribution)
     }
   }
 
   test("a completed unroutable A control returns overflow and releases the next command") {
     val routedCfg = cfg.copy(fiberWidth = 8, maxFibers = 4,
-      macLanes = 16, outputLanes = 16)
+      macLanes = 16, outputLanes = 16, useBenesDistribution = true)
     class FaultInjectedPERow extends TrapezoidPERow(routedCfg) {
       val injectFailure = in Bool()
       aResult.routable.allowOverride
@@ -426,7 +432,8 @@ class TrapezoidPERowSpec extends AnyFunSuite {
   test("Benes fast paths and per-operand caches work at small and paper widths") {
     for (laneCount <- Seq(16, 32)) {
       val routedCfg = cfg.copy(fiberWidth = 8, maxFibers = 4,
-        macLanes = laneCount, outputLanes = 16, localDepthPerBank = 16)
+        macLanes = laneCount, outputLanes = 16, localDepthPerBank = 16,
+        useBenesDistribution = true)
       simConfig.compile(new TrapezoidPERow(routedCfg)).doSim { dut =>
         dut.clockDomain.forkStimulus(10)
         clearInputs(dut, routedCfg)
@@ -736,4 +743,9 @@ class TrapezoidPERowSpec extends AnyFunSuite {
       assert(dut.io.response.payload.results(0).value.toInt == 8)
     }
   }
+}
+
+/** Exercise the same numerical/backpressure/latency contracts with crossbar. */
+class CrossbarPERowSpec extends TrapezoidPERowSpec {
+  override protected def useBenesDistribution: Boolean = false
 }

@@ -226,16 +226,6 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
 
   // Stage 1: the MFIU/shift equivalent distributes operands to fixed lanes.
   val mfiu = new MultiFiberIntersection(cfg)
-  val aBenesControls: BenesRouteControlGenerator =
-    if (cfg.macLanes > 16) new PipelinedBenesRouteControlGenerator(cfg)
-    else new BenesRouteControlGenerator(cfg)
-  val bBenesControls: BenesRouteControlGenerator =
-    if (cfg.macLanes > 16) new PipelinedBenesRouteControlGenerator(cfg)
-    else new BenesRouteControlGenerator(cfg)
-  val aFastControls = new RestrictedBenesRouteControlGenerator(cfg)
-  val bFastControls = new RestrictedBenesRouteControlGenerator(cfg)
-  val aBenesFabric = new BenesDistributionFabric(cfg)
-  val bBenesFabric = new BenesDistributionFabric(cfg)
   val input = inputStage.payload
   val fullFiberMask = B((BigInt(1) << cfg.fiberWidth) - 1,
     cfg.fiberWidth bits)
@@ -280,94 +270,201 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   val bRouteRoutable = Bool()
   val sparseRouteNeedsControl = useSparseTripRoute &&
     mfiu.io.count =/= 0 && !mfiu.io.overflow
-  val aSent = RegInit(False)
-  val bSent = RegInit(False)
-  val aResultValid = RegInit(False)
-  val bResultValid = RegInit(False)
-  val aResult = Reg(BenesRouteControlResult(cfg))
-  val bResult = Reg(BenesRouteControlResult(cfg))
-  private val controlCacheEntries = 4
-  val aCacheValid = Vec((0 until controlCacheEntries).map(_ => RegInit(False)))
-  val bCacheValid = Vec((0 until controlCacheEntries).map(_ => RegInit(False)))
-  val aCacheMetadata = Vec((0 until controlCacheEntries).map(_ =>
-    Reg(BenesRouteMetadata(cfg))))
-  val bCacheMetadata = Vec((0 until controlCacheEntries).map(_ =>
-    Reg(BenesRouteMetadata(cfg))))
-  val aCacheControls = Vec((0 until controlCacheEntries).map(_ =>
-    Reg(Bits(cfg.benesControlWidth bits))))
-  val bCacheControls = Vec((0 until controlCacheEntries).map(_ =>
-    Reg(Bits(cfg.benesControlWidth bits))))
-  val aCacheReplace = Reg(UInt(log2Up(controlCacheEntries) bits)) init 0
-  val bCacheReplace = Reg(UInt(log2Up(controlCacheEntries) bits)) init 0
-  val currentMetadata = PERowBenesMetadata(cfg)
-  currentMetadata.routeValid := mfiu.io.routes.map(_.valid).asBits
-  for (lane <- 0 until cfg.macLanes) {
-    currentMetadata.aSourceIndices(lane) := mfiu.io.routes(lane).aSourceIndex
-    currentMetadata.bSourceIndices(lane) := mfiu.io.routes(lane).bSourceIndex
-    aBenesFabric.io.sources(lane)(0) := mfiu.io.aSourceValid(lane)
-    aBenesFabric.io.sources(lane)(cfg.dataWidth downto 1) :=
-      mfiu.io.aSources(lane).asBits
-    bBenesFabric.io.sources(lane)(0) := mfiu.io.bSourceValid(lane)
-    bBenesFabric.io.sources(lane)(cfg.dataWidth downto 1) :=
-      mfiu.io.bSources(lane).asBits
-  }
-  aBenesControls.io.start.payload.routeValid := currentMetadata.routeValid
-  aBenesControls.io.start.payload.sourceIndices := currentMetadata.aSourceIndices
-  bBenesControls.io.start.payload.routeValid := currentMetadata.routeValid
-  bBenesControls.io.start.payload.sourceIndices := currentMetadata.bSourceIndices
-  aFastControls.io.metadata := aBenesControls.io.start.payload
-  bFastControls.io.metadata := bBenesControls.io.start.payload
-  val aFastRoute = aFastControls.io.supported
-  val bFastRoute = bFastControls.io.supported
-  val aCacheHits = Bits(controlCacheEntries bits)
-  val bCacheHits = Bits(controlCacheEntries bits)
-  for (entry <- 0 until controlCacheEntries) {
-    var aMatches: Bool = (aCacheMetadata(entry).routeValid & currentMetadata.routeValid) ===
-      currentMetadata.routeValid
-    var bMatches: Bool = (bCacheMetadata(entry).routeValid & currentMetadata.routeValid) ===
-      currentMetadata.routeValid
+  // Elaboration selects one physical distribution architecture.
+  val aDistributed = Vec(SInt(cfg.dataWidth bits), cfg.macLanes)
+  val bDistributed = Vec(SInt(cfg.dataWidth bits), cfg.macLanes)
+  val routeCommit = Bool()
+  val routedOverflow = Bool()
+  // Exposed only for legacy Beneš fault-injection tests.
+  val aResult = if (cfg.useBenesDistribution) Reg(BenesRouteControlResult(cfg)) else null
+  val bResult = if (cfg.useBenesDistribution) Reg(BenesRouteControlResult(cfg)) else null
+  if (cfg.useBenesDistribution) {
+    val aBenesControls: BenesRouteControlGenerator =
+      if (cfg.macLanes > 16) new PipelinedBenesRouteControlGenerator(cfg)
+      else new BenesRouteControlGenerator(cfg)
+    val bBenesControls: BenesRouteControlGenerator =
+      if (cfg.macLanes > 16) new PipelinedBenesRouteControlGenerator(cfg)
+      else new BenesRouteControlGenerator(cfg)
+    val aFastControls = new RestrictedBenesRouteControlGenerator(cfg)
+    val bFastControls = new RestrictedBenesRouteControlGenerator(cfg)
+    val aBenesFabric = new BenesDistributionFabric(cfg)
+    val bBenesFabric = new BenesDistributionFabric(cfg)
+    val aSent = RegInit(False)
+    val bSent = RegInit(False)
+    val aResultValid = RegInit(False)
+    val bResultValid = RegInit(False)
+    val controlCacheEntries = 4
+    val aCacheValid = Vec((0 until controlCacheEntries).map(_ => RegInit(False)))
+    val bCacheValid = Vec((0 until controlCacheEntries).map(_ => RegInit(False)))
+    val aCacheMetadata = Vec((0 until controlCacheEntries).map(_ =>
+      Reg(BenesRouteMetadata(cfg))))
+    val bCacheMetadata = Vec((0 until controlCacheEntries).map(_ =>
+      Reg(BenesRouteMetadata(cfg))))
+    val aCacheControls = Vec((0 until controlCacheEntries).map(_ =>
+      Reg(Bits(cfg.benesControlWidth bits))))
+    val bCacheControls = Vec((0 until controlCacheEntries).map(_ =>
+      Reg(Bits(cfg.benesControlWidth bits))))
+    val aCacheReplace = Reg(UInt(log2Up(controlCacheEntries) bits)) init 0
+    val bCacheReplace = Reg(UInt(log2Up(controlCacheEntries) bits)) init 0
+    val currentMetadata = PERowBenesMetadata(cfg)
+    currentMetadata.routeValid := mfiu.io.routes.map(_.valid).asBits
     for (lane <- 0 until cfg.macLanes) {
-      aMatches = aMatches && (!currentMetadata.routeValid(lane) ||
-        aCacheMetadata(entry).sourceIndices(lane) === currentMetadata.aSourceIndices(lane))
-      bMatches = bMatches && (!currentMetadata.routeValid(lane) ||
-        bCacheMetadata(entry).sourceIndices(lane) === currentMetadata.bSourceIndices(lane))
+      currentMetadata.aSourceIndices(lane) := mfiu.io.routes(lane).aSourceIndex
+      currentMetadata.bSourceIndices(lane) := mfiu.io.routes(lane).bSourceIndex
+      aBenesFabric.io.sources(lane)(0) := mfiu.io.aSourceValid(lane)
+      aBenesFabric.io.sources(lane)(cfg.dataWidth downto 1) :=
+        mfiu.io.aSources(lane).asBits
+      bBenesFabric.io.sources(lane)(0) := mfiu.io.bSourceValid(lane)
+      bBenesFabric.io.sources(lane)(cfg.dataWidth downto 1) :=
+        mfiu.io.bSources(lane).asBits
     }
-    aCacheHits(entry) := aCacheValid(entry) && aMatches
-    bCacheHits(entry) := bCacheValid(entry) && bMatches
-  }
-  val aCacheHit = aCacheHits.orR
-  val bCacheHit = bCacheHits.orR
-  val aCacheHitIndex = OHToUInt(OHMasking.first(aCacheHits))
-  val bCacheHitIndex = OHToUInt(OHMasking.first(bCacheHits))
-  val requestNeeded = inputStage.valid && sparseRouteNeedsControl
-  aBenesControls.io.start.valid := requestNeeded && !aFastRoute && !aCacheHit && !aSent
-  bBenesControls.io.start.valid := requestNeeded && !bFastRoute && !bCacheHit && !bSent
-  aBenesControls.io.result.ready := !aResultValid
-  bBenesControls.io.result.ready := !bResultValid
-  when(aBenesControls.io.start.fire) { aSent := True }
-  when(bBenesControls.io.start.fire) { bSent := True }
-  when(aBenesControls.io.result.fire) {
-    aResult := aBenesControls.io.result.payload
-    aResultValid := True
-  }
-  when(bBenesControls.io.result.fire) {
-    bResult := bBenesControls.io.result.payload
-    bResultValid := True
-  }
-  val aControlsAvailable = aFastRoute || aCacheHit || aResultValid
-  val bControlsAvailable = bFastRoute || bCacheHit || bResultValid
-  routeControlsReady := !sparseRouteNeedsControl ||
-    (aControlsAvailable && bControlsAvailable)
-  aRouteRoutable := !sparseRouteNeedsControl || aFastRoute ||
-    aCacheHit || (aResultValid && aResult.routable)
-  bRouteRoutable := !sparseRouteNeedsControl || bFastRoute ||
-    bCacheHit || (bResultValid && bResult.routable)
-  aBenesFabric.io.controls := Mux(aFastRoute, aFastControls.io.controls,
-    Mux(aCacheHit, aCacheControls(aCacheHitIndex), aResult.controls))
-  bBenesFabric.io.controls := Mux(bFastRoute, bFastControls.io.controls,
-    Mux(bCacheHit, bCacheControls(bCacheHitIndex), bResult.controls))
-  when(inputStage.valid && sparseRouteNeedsControl && !routeControlsReady) {
-    controlPrepareCycleCounter := controlPrepareCycleCounter + 1
+    aBenesControls.io.start.payload.routeValid := currentMetadata.routeValid
+    aBenesControls.io.start.payload.sourceIndices := currentMetadata.aSourceIndices
+    bBenesControls.io.start.payload.routeValid := currentMetadata.routeValid
+    bBenesControls.io.start.payload.sourceIndices := currentMetadata.bSourceIndices
+    aFastControls.io.metadata := aBenesControls.io.start.payload
+    bFastControls.io.metadata := bBenesControls.io.start.payload
+    val aFastRoute = aFastControls.io.supported
+    val bFastRoute = bFastControls.io.supported
+    val aCacheHits = Bits(controlCacheEntries bits)
+    val bCacheHits = Bits(controlCacheEntries bits)
+    for (entry <- 0 until controlCacheEntries) {
+      var aMatches: Bool = (aCacheMetadata(entry).routeValid & currentMetadata.routeValid) ===
+        currentMetadata.routeValid
+      var bMatches: Bool = (bCacheMetadata(entry).routeValid & currentMetadata.routeValid) ===
+        currentMetadata.routeValid
+      for (lane <- 0 until cfg.macLanes) {
+        aMatches = aMatches && (!currentMetadata.routeValid(lane) ||
+          aCacheMetadata(entry).sourceIndices(lane) === currentMetadata.aSourceIndices(lane))
+        bMatches = bMatches && (!currentMetadata.routeValid(lane) ||
+          bCacheMetadata(entry).sourceIndices(lane) === currentMetadata.bSourceIndices(lane))
+      }
+      aCacheHits(entry) := aCacheValid(entry) && aMatches
+      bCacheHits(entry) := bCacheValid(entry) && bMatches
+    }
+    val aCacheHit = aCacheHits.orR
+    val bCacheHit = bCacheHits.orR
+    val aCacheHitIndex = OHToUInt(OHMasking.first(aCacheHits))
+    val bCacheHitIndex = OHToUInt(OHMasking.first(bCacheHits))
+    val requestNeeded = inputStage.valid && sparseRouteNeedsControl
+    aBenesControls.io.start.valid := requestNeeded && !aFastRoute && !aCacheHit && !aSent
+    bBenesControls.io.start.valid := requestNeeded && !bFastRoute && !bCacheHit && !bSent
+    aBenesControls.io.result.ready := !aResultValid
+    bBenesControls.io.result.ready := !bResultValid
+    when(aBenesControls.io.start.fire) { aSent := True }
+    when(bBenesControls.io.start.fire) { bSent := True }
+    when(aBenesControls.io.result.fire) {
+      aResult := aBenesControls.io.result.payload
+      aResultValid := True
+    }
+    when(bBenesControls.io.result.fire) {
+      bResult := bBenesControls.io.result.payload
+      bResultValid := True
+    }
+    val aControlsAvailable = aFastRoute || aCacheHit || aResultValid
+    val bControlsAvailable = bFastRoute || bCacheHit || bResultValid
+    routeControlsReady := !sparseRouteNeedsControl ||
+      (aControlsAvailable && bControlsAvailable)
+    aRouteRoutable := !sparseRouteNeedsControl || aFastRoute ||
+      aCacheHit || (aResultValid && aResult.routable)
+    bRouteRoutable := !sparseRouteNeedsControl || bFastRoute ||
+      bCacheHit || (bResultValid && bResult.routable)
+    aBenesFabric.io.controls := Mux(aFastRoute, aFastControls.io.controls,
+      Mux(aCacheHit, aCacheControls(aCacheHitIndex), aResult.controls))
+    bBenesFabric.io.controls := Mux(bFastRoute, bFastControls.io.controls,
+      Mux(bCacheHit, bCacheControls(bCacheHitIndex), bResult.controls))
+    when(inputStage.valid && sparseRouteNeedsControl && !routeControlsReady) {
+      controlPrepareCycleCounter := controlPrepareCycleCounter + 1
+    }
+
+    when(routeCommit) {
+      aSent := False
+      bSent := False
+      aResultValid := False
+      bResultValid := False
+      when(sparseRouteNeedsControl && !routedOverflow) {
+        for (entry <- 0 until controlCacheEntries) {
+          when(aCacheReplace === entry && !aFastRoute && !aCacheHit && aResultValid) {
+            aCacheValid(entry) := True
+            aCacheMetadata(entry) := aBenesControls.io.start.payload
+            aCacheControls(entry) := aResult.controls
+          }
+          when(bCacheReplace === entry && !bFastRoute && !bCacheHit && bResultValid) {
+            bCacheValid(entry) := True
+            bCacheMetadata(entry) := bBenesControls.io.start.payload
+            bCacheControls(entry) := bResult.controls
+          }
+        }
+        when(!aFastRoute && !aCacheHit && aResultValid) { aCacheReplace := aCacheReplace + 1 }
+        when(!bFastRoute && !bCacheHit && bResultValid) { bCacheReplace := bCacheReplace + 1 }
+      }
+      when(input.endOfTile) {
+        for (entry <- 0 until controlCacheEntries) {
+          aCacheValid(entry) := False
+          bCacheValid(entry) := False
+        }
+        aCacheReplace := 0
+        bCacheReplace := 0
+      }
+    }
+    when(routeCommit && useSparseTripRoute && !routedOverflow) {
+      assert(aRouteRoutable && bRouteRoutable,
+        "A successful MFIU route must have both Benes controls")
+    }
+    val benesCommandCounter = Reg(UInt(32 bits)) init 0
+    val aCacheHitCounter = Reg(UInt(32 bits)) init 0
+    val bCacheHitCounter = Reg(UInt(32 bits)) init 0
+    val aFastCounter = Reg(UInt(32 bits)) init 0
+    val bFastCounter = Reg(UInt(32 bits)) init 0
+    val aSearchCounter = Reg(UInt(32 bits)) init 0
+    val bSearchCounter = Reg(UInt(32 bits)) init 0
+    when(routeCommit && sparseRouteNeedsControl) {
+      benesCommandCounter := benesCommandCounter + 1
+      when(aFastRoute) { aFastCounter := aFastCounter + 1 }
+      when(bFastRoute) { bFastCounter := bFastCounter + 1 }
+      when(aCacheHit && !aFastRoute) { aCacheHitCounter := aCacheHitCounter + 1 }
+      when(bCacheHit && !bFastRoute) { bCacheHitCounter := bCacheHitCounter + 1 }
+    }
+    when(aBenesControls.io.start.fire) { aSearchCounter := aSearchCounter + 1 }
+    when(bBenesControls.io.start.fire) { bSearchCounter := bSearchCounter + 1 }
+    io.benesPerformance.commands := benesCommandCounter
+    io.benesPerformance.aCacheHits := aCacheHitCounter
+    io.benesPerformance.bCacheHits := bCacheHitCounter
+    io.benesPerformance.aFastRoutes := aFastCounter
+    io.benesPerformance.bFastRoutes := bFastCounter
+    io.benesPerformance.aSearches := aSearchCounter
+    io.benesPerformance.bSearches := bSearchCounter
+    io.benesPerformance.prepareCycles := controlPrepareCycleCounter
+    io.benesPerformance.aSearchCycles := aBenesControls.io.searchCycles
+    io.benesPerformance.bSearchCycles := bBenesControls.io.searchCycles
+    io.benesPerformance.aBacktracks := aBenesControls.io.backtrackCount
+    io.benesPerformance.bBacktracks := bBenesControls.io.backtrackCount
+    for (lane <- 0 until cfg.macLanes) {
+      aDistributed(lane) := aBenesFabric.io.outputs(lane)(cfg.dataWidth downto 1).asSInt
+      bDistributed(lane) := bBenesFabric.io.outputs(lane)(cfg.dataWidth downto 1).asSInt
+    }
+  } else {
+    val aCrossbar = new OperandDistributionNetwork(cfg)
+    val bCrossbar = new OperandDistributionNetwork(cfg)
+    val routeMask = mfiu.io.routes.map(_.valid).asBits
+    aCrossbar.io.sources := mfiu.io.aSources
+    bCrossbar.io.sources := mfiu.io.bSources
+    aCrossbar.io.sourceValid := mfiu.io.aSourceValid
+    bCrossbar.io.sourceValid := mfiu.io.bSourceValid
+    aCrossbar.io.laneValid := routeMask
+    bCrossbar.io.laneValid := routeMask
+    for (lane <- 0 until cfg.macLanes) {
+      aCrossbar.io.sourceIndex(lane) := mfiu.io.routes(lane).aSourceIndex
+      bCrossbar.io.sourceIndex(lane) := mfiu.io.routes(lane).bSourceIndex
+      aDistributed(lane) := aCrossbar.io.outputs(lane)
+      bDistributed(lane) := bCrossbar.io.outputs(lane)
+    }
+    // A crossbar accepts every valid source-to-lane multicast in one pass.
+    routeControlsReady := True
+    aRouteRoutable := !aCrossbar.io.routeError
+    bRouteRoutable := !bCrossbar.io.routeError
+    // Keep the public legacy counter ABI; no Beneš activity exists here.
+    io.benesPerformance := BenesPerformanceCounters().getZero
   }
 
   val routed = PERowRoutePayload(cfg)
@@ -398,22 +495,20 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
     val tripValid = Bool()
     val tripAOperand = SInt(cfg.dataWidth bits)
     val tripBOperand = SInt(cfg.dataWidth bits)
-    val benesA = aBenesFabric.io.outputs(lane)
-    val benesB = bBenesFabric.io.outputs(lane)
-    val benesAOperand = benesA(cfg.dataWidth downto 1).asSInt
-    val benesBOperand = benesB(cfg.dataWidth downto 1).asSInt
+    val distributedAOperand = aDistributed(lane)
+    val distributedBOperand = bDistributed(lane)
     if (lane < cfg.fiberWidth) {
       tripValid := Mux(denseFastPath, True, laneRoute.valid)
       tripAFiber := Mux(denseFastPath, denseAFiber, laneRoute.aFiber)
       tripBFiber := Mux(denseFastPath, denseBFiber, laneRoute.bFiber)
-      tripAOperand := Mux(denseFastPath, denseA.values(lane), benesAOperand)
-      tripBOperand := Mux(denseFastPath, denseB.values(lane), benesBOperand)
+      tripAOperand := Mux(denseFastPath, denseA.values(lane), distributedAOperand)
+      tripBOperand := Mux(denseFastPath, denseB.values(lane), distributedBOperand)
     } else {
       tripValid := laneRoute.valid
       tripAFiber := laneRoute.aFiber
       tripBFiber := laneRoute.bFiber
-      tripAOperand := benesAOperand
-      tripBOperand := benesBOperand
+      tripAOperand := distributedAOperand
+      tripBOperand := distributedBOperand
     }
 
     val gustValid = Bool()
@@ -476,40 +571,8 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   routeInput.valid := inputStage.valid && routeControlsReady
   routeInput.payload := routed
   inputStage.ready := routeInput.ready && routeControlsReady
-  when(routeInput.fire) {
-    aSent := False
-    bSent := False
-    aResultValid := False
-    bResultValid := False
-    when(sparseRouteNeedsControl && !routed.overflow) {
-      for (entry <- 0 until controlCacheEntries) {
-        when(aCacheReplace === entry && !aFastRoute && !aCacheHit && aResultValid) {
-          aCacheValid(entry) := True
-          aCacheMetadata(entry) := aBenesControls.io.start.payload
-          aCacheControls(entry) := aResult.controls
-        }
-        when(bCacheReplace === entry && !bFastRoute && !bCacheHit && bResultValid) {
-          bCacheValid(entry) := True
-          bCacheMetadata(entry) := bBenesControls.io.start.payload
-          bCacheControls(entry) := bResult.controls
-        }
-      }
-      when(!aFastRoute && !aCacheHit && aResultValid) { aCacheReplace := aCacheReplace + 1 }
-      when(!bFastRoute && !bCacheHit && bResultValid) { bCacheReplace := bCacheReplace + 1 }
-    }
-    when(input.endOfTile) {
-      for (entry <- 0 until controlCacheEntries) {
-        aCacheValid(entry) := False
-        bCacheValid(entry) := False
-      }
-      aCacheReplace := 0
-      bCacheReplace := 0
-    }
-  }
-  when(routeInput.fire && useSparseTripRoute && !routed.overflow) {
-    assert(aRouteRoutable && bRouteRoutable,
-      "A successful MFIU route must have both Benes controls")
-  }
+  routeCommit := routeInput.fire
+  routedOverflow := routed.overflow
   val routeStage = if (cfg.macLanes > 64) {
     routeInput.m2sPipe()
   } else {
@@ -730,32 +793,5 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   io.macCycles := macCycleCounter
   io.mrnCycles := mrnCycleCounter
   io.responseCycles := responseCycleCounter
-  val benesCommandCounter = Reg(UInt(32 bits)) init 0
-  val aCacheHitCounter = Reg(UInt(32 bits)) init 0
-  val bCacheHitCounter = Reg(UInt(32 bits)) init 0
-  val aFastCounter = Reg(UInt(32 bits)) init 0
-  val bFastCounter = Reg(UInt(32 bits)) init 0
-  val aSearchCounter = Reg(UInt(32 bits)) init 0
-  val bSearchCounter = Reg(UInt(32 bits)) init 0
-  when(routeInput.fire && sparseRouteNeedsControl) {
-    benesCommandCounter := benesCommandCounter + 1
-    when(aFastRoute) { aFastCounter := aFastCounter + 1 }
-    when(bFastRoute) { bFastCounter := bFastCounter + 1 }
-    when(aCacheHit && !aFastRoute) { aCacheHitCounter := aCacheHitCounter + 1 }
-    when(bCacheHit && !bFastRoute) { bCacheHitCounter := bCacheHitCounter + 1 }
-  }
-  when(aBenesControls.io.start.fire) { aSearchCounter := aSearchCounter + 1 }
-  when(bBenesControls.io.start.fire) { bSearchCounter := bSearchCounter + 1 }
-  io.benesPerformance.commands := benesCommandCounter
-  io.benesPerformance.aCacheHits := aCacheHitCounter
-  io.benesPerformance.bCacheHits := bCacheHitCounter
-  io.benesPerformance.aFastRoutes := aFastCounter
-  io.benesPerformance.bFastRoutes := bFastCounter
-  io.benesPerformance.aSearches := aSearchCounter
-  io.benesPerformance.bSearches := bSearchCounter
-  io.benesPerformance.prepareCycles := controlPrepareCycleCounter
-  io.benesPerformance.aSearchCycles := aBenesControls.io.searchCycles
-  io.benesPerformance.bSearchCycles := bBenesControls.io.searchCycles
-  io.benesPerformance.aBacktracks := aBenesControls.io.backtrackCount
-  io.benesPerformance.bBacktracks := bBenesControls.io.backtrackCount
+
 }

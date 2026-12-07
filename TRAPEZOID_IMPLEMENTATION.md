@@ -2,6 +2,8 @@
 
 本文档说明当前工程如何对应 Trapezoid 论文中的计算阵列，以及当前 RTL 仿真可以证明什么、不能证明什么。文档中的“周期”均指仿真时钟周期，不等同于论文图表中的归一化性能数字。
 
+**2026-12-07 当前分支为 `optimize/crossbar-distribution`，从 v0.97（`eb43179`）新建。** 默认 PE 改用 A/B 直接多播 crossbar，移除主路径上的 Beneš 求解等待、控制缓存及 switch fabric。`useBenesDistribution=true` / `--distribution=benes` 只作为独立生成的对照配置；一个 PE 不同时实例化两种分发网络。历史 Beneš 结构和周期表仍保留，当前变体的实现、对照方法及测量结果见 9.5。它是面向部署的架构实验，不代表论文 Beneš 结构的等价门级复现。
+
 2026-12-02 当前工作以 `d28a8bf`（v0.92）为基线，位于 `optimize/v0.92-area` 分支；原 v0.94 保留在 `main`，未改写历史。每行恢复 A/B 两个并行 Beneš 求解器，保留 v0.94 单个求解器内部的常量布局、固定切片和四路简化，没有恢复共享求解器的串行等待。以下历史测试表仍注明各自测量日期；本轮保持周期的面积优化、验证边界和 FPGA 综合入口见 9.2。
 
 ## 1. 实现范围和术语
@@ -45,6 +47,7 @@
 | `localWordsPerBank` | 每个 bank 每条 line 的 word 数 | 4 |
 | `localDepthPerBank` | 每个 bank 的 line 深度 | 128 |
 | `responseFifoDepth` | PE row 响应 FIFO 深度 | 2 |
+| `useBenesDistribution` | elaboration 时选择分发架构；false 为 crossbar，true 为 Beneš 对照 | false |
 
 当前 `TrapezoidConfig.paper` 是 32-bit 整数操作数和 72-bit 整数累加器配置，不是 IEEE FP32 浮点实现。论文规模的“规模”主要指 `128 PE rows x 128 MAC lanes`、128-wide fiber 和 16-word line；数据类型和数值格式仍需要单独与论文实验平台确认。
 
@@ -173,6 +176,8 @@ MFIU 面向最多 4 个 A fiber 和 4 个 B fiber：
 因此，乘法器的数量由 `macLanes` 决定。paper 配置每个 PE row 有 128 个并行乘法 lane。乘法结果先扩展到 `accumulatorWidth`，再进入带坐标的 reduction network。
 
 ### 4.4 Distribution network
+
+本分支默认使用两份 `OperandDistributionNetwork`，分别处理 A 和 B。MFIU 的 `aSourceIndex/bSourceIndex` 直接控制每个 MAC 输出的平衡选择树：所有输出独立选择，可重复选择同一输入，构成完整多播 crossbar。无须先求解各级开关控制字；路由准备等待为零，仍保留原来的一拍 route FIFO。源有效性错误和 MFIU 容量溢出继续返回 overflow；不再存在 Beneš 多播拓扑无解。下面 Beneš 描述仅适用于显式开启的对照配置，具体命令及验证见 9.5。
 
 PE row 中有独立的 A、B 两个 `OperandDistributionNetwork`。MFIU 输出的是“哪个 source 参与哪个乘法”的索引；distribution network 把 source value 多播到对应 MAC lane。
 
@@ -713,18 +718,18 @@ FPGA_RTL_DIR=generated-unified-small FPGA_OUT=target/fpga-area-after \
 sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=small --samples=3 --measurements=target/area-after.csv'
 ```
 
-两个版本均通过 72 个 case（6 类 × 4 mode × 3 sample）的完整矩阵校验，逐 case 比较全部 25 个 CSV 字段相同，增加周期的 case 为 0。已保存 `target/area-v092-before.csv`、`target/area-v092-after.csv` 和 `target/area-cycle-comparison.json`。sample 0 的周期与 7.1 原表逐项一致，TrIP 的 MS×MS 为 1376、MS×D 为 1662；三个 sample 的均值如下：
+两个版本均通过 72 个 case（6 类 × 4 mode × 3 sample）的完整矩阵校验，逐 case 比较全部 25 个 CSV 字段相同，增加周期的 case 为 0。已保存 `target/area-v092-before.csv`、`target/area-v092-after.csv` 和 `target/area-cycle-comparison.json`。该历史 Beneš 版本的 sample 0 周期与 7.1 原表逐项一致，TrIP 的 MS×MS 为 1376、MS×D 为 1662。下表已更新为 **2026-12-07 crossbar 版本**的 small 端到端周期，取 `target/crossbar-after.csv` 中每类三个 sample 的均值；四模式共 72 个 case，计时边界为 descriptor 接受到最终 C 写响应，架构对照见 9.5：
 
 | Category | DenseIp | TrIp | TrGt | TrGs |
 | --- | ---: | ---: | ---: | ---: |
-| HS x HS | 1072.0 | 730.0 | 419.0 | 350.0 |
-| HS x MS | 1085.7 | 743.7 | 447.0 | 350.0 |
-| HS x D | 1117.0 | 775.0 | 585.0 | 350.0 |
-| MS x MS | 1492.7 | 1346.0 | 2167.7 | 1884.3 |
-| MS x D | 1858.0 | 1636.0 | 3855.3 | 2420.3 |
-| D x D | 1874.0 | 1938.0 | 8103.0 | 7328.0 |
+| HS x HS | 1050.0 | 730.0 | 419.0 | 350.0 |
+| HS x MS | 1063.7 | 743.7 | 447.0 | 350.0 |
+| HS x D | 1095.0 | 775.0 | 585.0 | 350.0 |
+| MS x MS | 1470.7 | 1148.0 | 2167.7 | 1884.3 |
+| MS x D | 1836.0 | 1500.0 | 3855.3 | 2420.3 |
+| D x D | 1852.0 | 1916.0 | 8103.0 | 7328.0 |
 
-默认与 `--dsp=true` 两份部署 RTL 均通过完整顶层 Verilator lint（`-Wno-fatal`），没有 error，仍有位宽/常量比较 warning；Tcl 综合/实现入口只做了静态流程检查。最终结构仍为 8 个 Beneš 求解器、8 个数据 fabric、4 棵共享 MRN、4 个 523-bit command FIFO。默认部署文件的 SHA-256 记录在 `target/area-deployment-manifest.json`，原始 v0.92 的独立部署文件保存在 `target/area-v092-baseline`，可与新部署目录在相同 Vivado 设置下综合比较。
+2026-12-02 历史 Beneš 默认版与 `--dsp=true` 两份部署 RTL 均通过完整顶层 Verilator lint（`-Wno-fatal`），没有 error，仍有位宽/常量比较 warning；Tcl 综合/实现入口只做了静态流程检查。最终结构仍为 8 个 Beneš 求解器、8 个数据 fabric、4 棵共享 MRN、4 个 523-bit command FIFO。默认部署文件的 SHA-256 记录在 `target/area-deployment-manifest.json`，原始 v0.92 的独立部署文件保存在 `target/area-v092-baseline`，可与新部署目录在相同 Vivado 设置下综合比较。
 
 用户提到的 3289/4513 周期属于另一组运行记录；当前仓库默认 small 的矩阵和样本得到的数值见 7.1，不能把不同参数和 workload 的绝对数值混用。保持周期的硬约束应由同一输入、相同反压与时钟下的新旧逐项比较来判断。面积下降、最高频率和布线后的实际收益仍待 FPGA 工具测量。
 
@@ -764,7 +769,7 @@ python3 scripts/compare-cycle-measurements.py \
 
 基线 CSV 是本次运行保存在 `target` 下的产物，不是仓库自带 fixture；重新建立基线时，应在 `90631e5` 的独立工作目录仅加入同一份测试侧 trace instrumentation，再以相同参数运行。比较脚本要求 case 集合、字段列表和所有字段完全一致，拒绝空文件、重复 case 和缺失 trace；只比较平均周期不满足本轮验收。
 
-本轮默认版实测：72 个 case（6 类 × 4 mode × 3 sample）全部通过矩阵校验，与 v0.95 的全部 26 列逐项相同，增加周期的 case 为 **0**；两份完整 CSV 的 SHA-256 都为 `72928cfd8b129f75b9d2e6337f4602674685327604d161fbd1dc89815bfe7f28`。因此总周期仍为 9.2 表中数值，未用平均值掩盖单 case 变化。结果保存在 `target/area-v096-comparison.json`。
+本轮默认版实测：72 个 case（6 类 × 4 mode × 3 sample）全部通过矩阵校验，与 v0.95 的全部 26 列逐项相同，增加周期的 case 为 **0**；两份完整 CSV 的 SHA-256 都为 `72928cfd8b129f75b9d2e6337f4602674685327604d161fbd1dc89815bfe7f28`。当时总周期保持历史 Beneš 基线数值（见 `target/area-v095-before-trace.csv`），未用平均值掩盖单 case 变化；9.2 的表格现已更新为 crossbar 结果。结果保存在 `target/area-v096-comparison.json`。
 
 DSP 提示版另跑 72 个 case，也通过全部矩阵校验，26 列与相同 v0.95 基线完全一致，CSV 校验值同上。对照报告为 `target/area-v096-dsp-comparison.json`。本轮合计 144 个端到端 case；Verilator 忽略物理 DSP 映射提示，因此这些结果证明当前 RTL 行为和握手保持，实际 DSP 使用与物理时序仍须 Vivado 验证。
 
@@ -834,11 +839,80 @@ python3 scripts/compare-mrn-rtl.py \
 
 本轮定向回归的 31 个不同用例全部通过：其中初轮有 30 项通过，修正上述测试启动问题后重跑 RAM/route/双 group 的 4 项并全部通过。包含 128-lane 共享 radix-K MRN、32/72-bit 极值、四 mode、随机反压、PE 流水延迟、无解 B 多播拆批及第二个 K tile 的完整结果。`target/mrn-v097-comparison/simulation.log` 记录 12000 周期的新旧 MRN 对照通过：4332 次空间接受、4327 次空间输出和 3622 次 temporal 输出；复位/结束时在途项也按相同规则处理，所有有效响应字段和握手逐拍一致。
 
-small 端到端实测完成 **72 个 case（6 类 × 4 mode × 3 sample）**，全部矩阵校验通过。相对 v0.96 的 26 个 CSV 字段逐项相同，包括 `handshakeTrace`，增加周期的 case 为 **0**；两份 CSV 的 SHA-256 均为 `72928cfd8b129f75b9d2e6337f4602674685327604d161fbd1dc89815bfe7f28`。周期均值继续使用 9.2 的表，没有减少 FIFO 或改变计时边界。原始记录和对照报告为 `target/area-v096-after.csv`、`target/area-v097-after.csv`、`target/area-v097-comparison.json`。
+small 端到端实测完成 **72 个 case（6 类 × 4 mode × 3 sample）**，全部矩阵校验通过。相对 v0.96 的 26 个 CSV 字段逐项相同，包括 `handshakeTrace`，增加周期的 case 为 **0**；两份 CSV 的 SHA-256 均为 `72928cfd8b129f75b9d2e6337f4602674685327604d161fbd1dc89815bfe7f28`。当时周期均值保持历史 Beneš 基线（见 `target/area-v096-after.csv`），没有减少 FIFO 或改变计时边界；9.2 的表格现已更新为 crossbar 结果。原始记录和对照报告为 `target/area-v096-after.csv`、`target/area-v097-after.csv`、`target/area-v097-comparison.json`。
 
 部署已重新生成至 `generated-unified-small`，与 `target/area-v097-after` 的已验证 RTL 逐字节相同；Beneš 求解器和 SRAM dependency 文件与 v0.96 相同。顶层 Verilator lint 无 error，保留 70 条位宽/常量比较 warning（`-Wno-fatal`）。生成代码确认四个适配器分别使用一块 `WIDTH=128/DEPTH=256/RAM_STYLE=block` SRAM，四行共享 PE、八个并行 Beneš solver 和各 FIFO 深度保持。部署与源码校验值、周期对照和结构参数记录于 `target/area-v097-deployment-manifest.json`；这是当前工作区候选版本，没有新建 v0.97 Git tag 或提交。
 
 默认部署生成命令仍是 `sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=small'`，综合须同时读取同目录的顶层 `.v`、`TrapezoidSram.v` 和 `TrapezoidBenesRouteControl.sv`。面积对照使用 `scripts/synth-unified-fpga.tcl`，分别将 `FPGA_RTL_DIR` 指向 `target/area-v097-before` 和 `generated-unified-small`；固定原器件、时钟、Vivado 版本和完整部署约束，再比较 LUT/FF/BRAM/WNS。BRAM 提示不是实际映射结果，功能仿真周期不变也不等于布线频率已通过。
+
+## 9.5 Crossbar 分发实验分支（2026-12-07）
+
+从提交 `eb43179` 新建 `optimize/crossbar-distribution`，不改写原分支历史。基线部署 RTL 保存在 `target/crossbar-before`，保留上一轮 small 的矩阵、内存延迟、四模式、四 PE row、16 个 INT8 MAC/row、32-bit 累加、FIFO 容量、MRN 和同步 SRAM。此分支的目标是用直接 crossbar 替代整个 Beneš 控制及数据分发路径，测量求解等待和拆批的代价。
+
+**物理结构。** `TrapezoidConfig.useBenesDistribution` 默认 false；在 `TrapezoidPERow` elaboration 时只选择一个分支：
+
+```text
+TrIP / sparse DenseIP：MFIU routes + packed A/B sources
+                     → A crossbar / B crossbar
+                     → 原 route FIFO → MAC → 共享 MRN → response FIFO
+
+DenseIP full-fiber：原固定 lane 快路径 → MAC → 共享 MRN
+TrGT / TrGS：原 Gustavson operand 选择 → MAC → 共享 MRN
+```
+
+每个 crossbar 输出以 MFIU 的源索引选择一个输入；输入重复出现不会争用路径。例如原先确认为 Beneš UNSAT 的 B 源映射 `[4,6,8,12,3,0,2,6,10,14,1,3]` 在 crossbar 中只需独立选择这些源，源 6/3 的多播与其他 lane 同拍完成。A/B 的任意有效映射不再触发 solver 搜索、backtrack 或路由无解拆批。MFIU 容量 overflow、非法源、MRN overflow 及其 controller 重试/失败处理仍保留，不能用 crossbar 把真正的失败变成成功。
+
+默认生成的 PE 没有 A/B Beneš solver、restricted controller、route metadata/control cache、结果保存寄存器和 Beneš switch fabric；`benesPerformance` 外部端口及 CSV 列保留以兼容工具，在 crossbar 配置中为零，不是 crossbar 操作计数。`controlPrepareCycles` 为零，route/MAC/MRN/response occupancy counters 继续计数。响应 tag、mode、目的地和反压仍经原 FIFO/elastic pipeline，未缩减缓冲，也未增加额外流水级。
+
+**为什么可能降低面积。** 删除了 small 四行共八份通用求解器，以及快速控制、控制缓存和控制字分发逻辑。另一方面，完整 crossbar 的数据选择规模约为 `O(N² × dataWidth)`，Beneš fabric 为 `O(N log N × dataWidth)`；数据网络本体可能变大，尤其 128 路。能否抵消控制器节省必须以同条件 routed LUT/FF/BRAM/DSP/WNS 测量，不能把删掉求解器的层次 LUT 直接当作最终净下降。无求解等待也不保证固定频率布线通过；当前保留原寄存边界，没有隐藏新增 DSP/网络 pipeline。
+
+分别生成两种互斥硬件，默认部署采用 crossbar：
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=small'
+sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=small --distribution=benes --output=target/crossbar-benes-reference'
+```
+
+第一个输出为 `generated-unified-small/UnifiedEndToEndSystem.v`。生成器暂继续复制 `TrapezoidBenesRouteControl.sv` 以兼容现有 DC/Vivado 文件列表，但 crossbar 顶层不引用该模块，未实例化的文件不会变成八个硬件求解器。综合继续使用完整同目录文件集；不要将旧 `simWorkspace` 的 Beneš 版本与新依赖混用。Scala 中还保留 solver/fabric 源码和测试，便于独立对照，并不表示默认硬件仍包含它们。
+
+真实 Verilator 端到端对照：
+
+```bash
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=small --samples=3 --distribution=crossbar --measurements=target/crossbar-after.csv'
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=small --samples=3 --distribution=benes --measurements=target/crossbar-benes-reference.csv'
+python3 scripts/compare-distribution-measurements.py \
+  --benes target/crossbar-benes-reference.csv --crossbar target/crossbar-after.csv \
+  --output target/crossbar-comparison.json
+```
+
+每版运行 6 类稀疏度 × 4 mode × 3 sample = 72 个 case，均从 descriptor 接受到最终 C 写响应计时。各版独立与软件矩阵乘法校验，再比较相同 case 的 checksum、useful MAC 和周期。架构改变允许命令次数、缓存访问及 trace 变化，因此不要求 TrIP 的所有 26 列与旧版完全相等；对未改动路径仍检查周期及接口 trace。原 `scripts/compare-cycle-measurements.py` 是保持周期的全列等价工具，应仅用于确认显式 Beneš 对照仍复现 v0.97，不能拿它要求 crossbar 与旧求解器的等待时序相同。
+
+测试新增 `CrossbarDistributionSpec`，覆盖 4/16/128 路任意多播、源/lane 有效位、INT8 极值及非法源错误；4 路枚举全部 256 个索引映射和 16 个 lane mask。`CrossbarPERowSpec` 复用 PE 的数值、四模式、tag、反压、溢出和延迟测试；其中两项显式 Beneš fault/cache 用例仍以 `true` 生成参考硬件，不冒充 crossbar 测试。`CrossbarRouteRetrySpec` 同时检查旧 UNSAT 反例直接成功且 retry=0、第二个 K tile 不丢失，以及注入不可恢复错误时仍向顶层报告失败。原 Beneš PE suite 保留；测试初始化先等待复位、在驱动后等待组合信号稳定，避免启动时的未初始化 valid/ready 被误采样，不过滤任何已提交响应或放宽结果断言。
+
+本轮 35 项定向回归全部通过，运行入口为：
+
+```bash
+sbt -batch 'testOnly trapezoid.CrossbarDistributionSpec trapezoid.CrossbarPERowSpec trapezoid.CrossbarRouteRetrySpec trapezoid.TrapezoidPERowSpec trapezoid.PERowStorageEquivalenceSpec'
+```
+
+crossbar 的 72 个 small end-to-end case 均完成软件矩阵校验；相对 v0.97 同 workload 的 72 个记录，checksum/useful MAC 均保持，逐 case 周期增加数为 0。TrGT/TrGS 的 total/first-write 周期、读写次数及逐拍握手 payload trace 均与原版相同。TrIP 均值如下：
+
+| Category | Beneš 周期 | Crossbar 周期 | 周期减少 |
+| --- | ---: | ---: | ---: |
+| HS x HS | 730.0 | 730.0 | 0% |
+| HS x MS | 743.7 | 743.7 | 0% |
+| HS x D | 775.0 | 775.0 | 0% |
+| MS x MS | 1346.0 | 1148.0 | 14.71% |
+| MS x D | 1636.0 | 1500.0 | 8.31% |
+| D x D | 1938.0 | 1916.0 | 1.14% |
+
+HS 类 TrIP 原本就主要走受限快路径，删除求解器没有减少原本不存在的等待。MS 类节省来自通用求解等待消失，以及真正不可路由批次不再需要因拓扑而拆分。DenseIp 在这组 workload 的各类别也均减少 22 cycle；稀疏 DenseIp 的兼容分发路径同样移除了通用求解等待，不能把 DenseIp 都解释成全 dense fast path。TrGT/TrGS 不使用 A/B 分发网络，周期保持。对照 JSON 记录每个 sample，不只比较均值；这些是 RTL 时钟周期，尚不是固定板级频率下测得的运行时间或能效。
+
+显式 Beneš 对照也已重新运行 72 个 case，全部 26 列与 v0.97 相同，CSV SHA-256 保持 `72928cfd8b129f75b9d2e6337f4602674685327604d161fbd1dc89815bfe7f28`；报告位于 `target/crossbar-benes-reference-comparison.json`。两版共 144 个 end-to-end case 均通过矩阵校验。新 `scripts/compare-distribution-measurements.py` 的最终报告 `target/crossbar-comparison.json` 记录 27 个 case 周期下降、45 个保持、0 个增加；TrGT/TrGS 全部 CSV 字段相同，crossbar 全部 Beneš counter 列为零。没有将保持周期工具的失败记录当成架构加速证据。
+
+默认 `generated-unified-small` 已更新，与已验证的 `target/crossbar-after` 三份 RTL 逐字节相同；公开顶层端口与 v0.97/Beneš 对照相同。生成层次确认四行共享 PE，每行两份 `OperandDistributionNetwork`，没有任何 Beneš solver/restricted controller/fabric 模块；参考版本则保留每行两份 solver 和 fabric、不实例化 crossbar。Verilator 顶层 lint 无 error，仍有 69 条位宽/常量比较 warning（`-Wno-fatal`）。结构、源码/部署 SHA-256 和对照结果记录在 `target/crossbar-deployment-manifest.json`。当前更改保存在新分支的工作区，没有创建新提交或 tag。
+
+资源对照入口仍是 `scripts/synth-unified-fpga.tcl`。固定实际器件、时钟、Vivado 版本和 XDC，令 `FPGA_RTL_DIR` 分别指向 `target/crossbar-benes-reference` 和 `generated-unified-small`，`FPGA_OUT` 使用两个目录。本地没有 Vivado/目标板连接，未测得最终面积、最高频率或上板加速比。
 
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 

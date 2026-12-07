@@ -346,12 +346,13 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
   }
 }
 
-/** Logical boundary of one paper-style N-to-N operand distribution network.
+/** Direct multicast crossbar implemented as one balanced selector per output.
   *
   * The MFIU/shift path presents at most `macLanes` contiguous source values.
   * Keeping source packing outside this block matches the interface expected by
-  * a Benes switch fabric and avoids selecting directly from maxFibers complete
-  * compressed-value arrays at every MAC lane.
+  * either distribution fabric and avoids selecting directly from maxFibers
+  * complete compressed-value arrays at every MAC lane. Every output selects
+  * independently, so repeated source indices need no global routing solver.
   */
 class OperandDistributionNetwork(cfg: TrapezoidConfig) extends Component {
   private def selectValue(values: Seq[SInt], index: UInt): SInt = {

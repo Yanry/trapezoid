@@ -17,7 +17,7 @@ object EndToEndCycleSimulation extends App {
     val parts = argument.stripPrefix("--").split("=", 2)
     require(parts.length == 2,
       s"expected --mode=..., --category=..., --samples=..., --sample=..., " +
-        s"--timeout=..., --measurements=..., --dsp=true|false, or --scale=..., got $argument")
+        s"--timeout=..., --measurements=..., --dsp=true|false, --distribution=crossbar|benes, or --scale=..., got $argument")
     parts(0) match {
       case "mode" => System.setProperty("trapezoid.bench.mode", parts(1))
       case "category" => System.setProperty("trapezoid.bench.category", parts(1))
@@ -26,6 +26,7 @@ object EndToEndCycleSimulation extends App {
       case "timeout" => System.setProperty("trapezoid.bench.timeout", parts(1))
       case "scale" => System.setProperty("trapezoid.bench.scale", parts(1))
       case "dsp" => System.setProperty("trapezoid.bench.dsp", parts(1))
+      case "distribution" => System.setProperty("trapezoid.bench.distribution", parts(1))
       case "measurements" => System.setProperty("trapezoid.bench.measurements", parts(1))
       case other => throw new IllegalArgumentException(s"unknown benchmark option $other")
     }
@@ -76,8 +77,11 @@ object EndToEndCycleSimulation extends App {
       localDepthPerBank = 32,
       responseFifoDepth = 2
     )
+  private val distribution = sys.props.getOrElse("trapezoid.bench.distribution", "crossbar")
+  require(Set("crossbar", "benes").contains(distribution))
   private val cfg = baseCfg.copy(preferDspMultipliers =
-    sys.props.get("trapezoid.bench.dsp").map(_.toBoolean).getOrElse(false))
+    sys.props.get("trapezoid.bench.dsp").map(_.toBoolean).getOrElse(false),
+    useBenesDistribution = distribution == "benes")
   private val tileCfg = TrIpTileConfig(cfg, maxColumns = dimension,
     maxRowsOverride = if (paperScale) dimension else cfg.peRows * cfg.maxFibers)
   private val matrixCfg = TrIpMatrixConfig(tileCfg,
@@ -797,6 +801,7 @@ object EndToEndCycleSimulation extends App {
     println(s"Per-workload RTL measurements: $path")
   }
   println(s"Benchmark scale: $benchmarkScale")
+  println(s"Operand distribution: $distribution")
   println(s"Matrix: ${dimension}x${dimension}; array: ${cfg.peRows} PE rows x " +
     s"${cfg.macLanes} MACs; cache: ${systemCfg.clusters.clusterCount} clusters x " +
     s"${systemCfg.clusters.banksPerCluster} banks")
@@ -837,7 +842,7 @@ object EndToEndCycleSimulation extends App {
       f"${average(category, mode)(_.cacheMisses)}%.1f | " +
       f"${average(category, mode)(_.usefulMacs)}%.1f |")
   }
-  if (hardwareProfile == EndToEndHardwareProfile.Unified) {
+  if (hardwareProfile == EndToEndHardwareProfile.Unified && cfg.useBenesDistribution) {
     println("\nBenes RTL counter deltas summed across PE rows")
     println("| Category | Mode | " + benesCounterNames.mkString(" | ") + " |")
     println("| :--- | :--- | " + benesCounterNames.map(_ => "---:").mkString(" | ") + " |")
@@ -846,6 +851,8 @@ object EndToEndCycleSimulation extends App {
         f"${average(category, mode)(_.benesCounters(index))}%.1f")
       println(s"| ${category.name} | $mode | ${counters.mkString(" | ")} |")
     }
+  } else if (!cfg.useBenesDistribution) {
+    println("\nCrossbar distribution: Beneš solver/cache/search counters are zero (legacy CSV columns retained).")
   }
   println("\nEvery total is counted from Verilator RTL clock edges. CSR pointer walking, " +
     "clustered-cache misses/refills, compute, result backpressure, and final C write " +

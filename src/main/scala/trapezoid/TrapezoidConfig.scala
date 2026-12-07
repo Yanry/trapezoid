@@ -22,7 +22,9 @@ case class TrapezoidConfig(
     localWordsPerBank: Int = 4,
     localDepthPerBank: Int = 128,
     responseFifoDepth: Int = 2,
-    preferDspMultipliers: Boolean = false
+    preferDspMultipliers: Boolean = false,
+    // Elaboration-time choice; never instantiate both networks in one PE row.
+    useBenesDistribution: Boolean = false
 ) {
   require(dataWidth > 0)
   require(fiberWidth >= 2)

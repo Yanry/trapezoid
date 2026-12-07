@@ -19,6 +19,17 @@ Small:
 sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=small'
 ```
 
+On branch `optimize/crossbar-distribution` this defaults to direct A/B
+multicast crossbars. It does not instantiate Beneš solvers, control caches or
+fabrics. Generate a separate Beneš reference for area/cycle comparison with:
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=small --distribution=benes --output=target/crossbar-benes-reference'
+```
+
+The generator still copies the unused Beneš dependency file for compatibility
+with existing synthesis file lists; the default top does not reference it.
+
 Scaled paper or full paper:
 
 ```bash

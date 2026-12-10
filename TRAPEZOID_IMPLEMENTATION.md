@@ -4,6 +4,8 @@
 
 **2026-12-07 当前分支为 `optimize/crossbar-distribution`，从 v0.97（`eb43179`）新建。** 默认 PE 改用 A/B 直接多播 crossbar，移除主路径上的 Beneš 求解等待、控制缓存及 switch fabric。`useBenesDistribution=true` / `--distribution=benes` 只作为独立生成的对照配置；一个 PE 不同时实例化两种分发网络。历史 Beneš 结构和周期表仍保留，当前变体的实现、对照方法及测量结果见 9.5。它是面向部署的架构实验，不代表论文 Beneš 结构的等价门级复现。
 
+**2026-12-10 新增外部调度数据通路。** 在 v0.98（`f9d9e9a`）上增加独立 `TrapezoidDatapath`，不改动原完整系统：直接提供 PE 命令/响应、MRN 配置/temporal、buffer 和 cache/refill 接口，调度由外部完成。新生成器默认 **small + DSP 提示 + 完整 Beneš PE**，区别于原 Unified 生成器的默认 Crossbar、DSP=false。硬件边界、生成/综合命令和回放周期见 9.6。
+
 2026-12-02 当前工作以 `d28a8bf`（v0.92）为基线，位于 `optimize/v0.92-area` 分支；原 v0.94 保留在 `main`，未改写历史。每行恢复 A/B 两个并行 Beneš 求解器，保留 v0.94 单个求解器内部的常量布局、固定切片和四路简化，没有恢复共享求解器的串行等待。以下历史测试表仍注明各自测量日期；本轮保持周期的面积优化、验证边界和 FPGA 综合入口见 9.2。
 
 ## 1. 实现范围和术语
@@ -125,6 +127,24 @@ matrix controller / Gustavson engine
 ```
 
 因此，单 PE row 测试可以验证真实 `TrapezoidPERow`，但不能代表 128-row 阵列的 inter-row load balance、NoC/广播、全局 cache 冲突和结果合并。
+
+### 3.3 外部调度版本：`TrapezoidDatapath`
+
+新顶层与完整系统并列，small 直接实例化四个完整 `TrapezoidPERow`、四个 `BankedLocalBuffer` 和一个 `ClusteredReadCache`。它不连接 PE、buffer 和 cache 的数据路径，外部负责取数、发命令、分配 bank/address、提交 temporal merge、捕获结果。各模块之间没有隐藏 scheduler 或新增队列。
+
+```text
+                 外部 mapper / replay / host（不综合进此顶层）
+                  │            │                │
+       command / response  LocalBufferBus    cache request / response
+                  │            │                │
+             4 × PE row    4 × local buffer   clustered cache
+                  │                             │
+     mrnProgram + temporal MRN          2 × refill request / response
+                  │                             │
+                 外部控制与数据搬运服务（不在硬件内自动串联）
+```
+
+`UnifiedEndToEndSystem` 继续保留 descriptor、CSR/DMA 前端、tile/row scheduler 和写回，作为完整系统基线；新顶层是可综合的部件边界，不是可以直接接 AXI/PCIe 就自行计算矩阵的 kernel。接口含义、外部职责和计时口径见 9.6。
 
 ## 4. 重要硬件模块
 
@@ -913,6 +933,135 @@ HS 类 TrIP 原本就主要走受限快路径，删除求解器没有减少原�
 默认 `generated-unified-small` 已更新，与已验证的 `target/crossbar-after` 三份 RTL 逐字节相同；公开顶层端口与 v0.97/Beneš 对照相同。生成层次确认四行共享 PE，每行两份 `OperandDistributionNetwork`，没有任何 Beneš solver/restricted controller/fabric 模块；参考版本则保留每行两份 solver 和 fabric、不实例化 crossbar。Verilator 顶层 lint 无 error，仍有 69 条位宽/常量比较 warning（`-Wno-fatal`）。结构、源码/部署 SHA-256 和对照结果记录在 `target/crossbar-deployment-manifest.json`。当前更改保存在新分支的工作区，没有创建新提交或 tag。
 
 资源对照入口仍是 `scripts/synth-unified-fpga.tcl`。固定实际器件、时钟、Vivado 版本和 XDC，令 `FPGA_RTL_DIR` 分别指向 `target/crossbar-benes-reference` 和 `generated-unified-small`，`FPGA_OUT` 使用两个目录。本地没有 Vivado/目标板连接，未测得最终面积、最高频率或上板加速比。
+
+## 9.6 外部调度数据通路、资源边界与回放（2026-12-10）
+
+本轮基于回退后的 `f9d9e9a` v0.98，新增 `TrapezoidDatapath.scala` 和 `TrapezoidDatapathRtlGenerator.scala`。没有恢复 v0.99 的 cache 槽号队列修改，也没有修改完整系统的调度算法。`TrapezoidDatapathConfig` 只复用 `UnifiedEndToEndRtlConfig` 的 sizing；构造这些 Scala 配置不会实例化矩阵/CSR/调度硬件。
+
+**保留的硬件。** 默认 small 为四行、每行 16 个 INT8 multiplier、32-bit accumulator、8-bit coordinate、完整 MFIU、A/B Beneš 路由求解/fast path/control cache/fabric、四级共享 MRN（包括 temporal 端口）、原 command/route/response FIFO 和各 PE occupancy counter。每行独立 buffer 为四 bank × 32 line × 4 word × 32-bit，共 2 KiB/row、8 KiB/四行。cache 保留原 small 的 14 client、4 cluster × 2 bank、每 bank 2 MSHR、64 set、128-bit line、两个 refill channel，总 data 容量 8 KiB，data RAM 的 BRAM 提示和响应 FIFO 保持原样。
+
+cache 内部的 bank 仲裁、credit、MSHR、refill 响应匹配、顺序队列与 response FIFO 属于 cache 的必要控制，仍保留。PE 内部 Beneš solver 和 MRN 的状态/握手也保留。这里移除的是系统级任务调度，不是删掉部件运行所需的控制逻辑。
+
+**不实例化的硬件。** 新顶层不含 `ModeSharedTileController`、`TrIpTileController`、`TrIpMatrixController`、`CsrGustavsonDescriptorFrontend`、`CachedTrGtSubrowAdapter` / array scheduler、`TrGtSubrowScheduler`、`TrGsSpatialRowScheduler`、`TrGsSpatialEngine`、`StreamingGustavsonTileEngine` 或 C DMA writeback。也不包含它们的 descriptor/cursor/partial accumulator/预取 RAM。外部负责矩阵分块、MFIU 容量预检查、B-column packing、行分配、buffer 地址与掩码、跨命令/跨 row 累加、refill 延迟服务和最终 C 组织。没有硬件将 cache response 自动送进 PE。
+
+**公开接口。**
+
+| 接口 | 协议与用途 |
+| --- | --- |
+| `commands(row)` / `responses(row)` | 逐行 ready/valid，原 `PERowCommand/PERowResponse`；保留 mode、responseTag、命令 endOfTile 及结果中的 endOfTile、overflow、目的 bank/word |
+| `mrnProgram(row)` | 原 mapper programming Flow，无 ready；外部按 level/node/profile 提交合法控制 word |
+| `temporalMrnInputs(row)(bank)` / `temporalMrnOutputs(row)(bank)` | 每行每 bank 独立 ready/valid；通过原共享 arithmetic node 执行 IP reduction / Gustavson merge；调用方维护旧 partial 的生命周期 |
+| `localBuffers(row)` | `LocalBufferBus`；每 bank 一路带 byte mask 的写 Flow、一路读命令 Flow和下一拍读响应 Flow；没有 ready，回放器必须在 valid 拍捕获，不能用下游阻塞要求 buffer 保持该响应 |
+| `cacheRequests(client)` / `cacheResponses(client)` | 原 cache 请求/响应 Stream，保留 requestId、wasHit、error；client 不再绑定某个内部 scheduler |
+| `refillRequests(channel)` / `refillResponses(channel)` | small 为两路 Stream；外部提供地址对应的 line 数据，可乱序返回不同 bank，遵守 valid 保持及 ready 握手 |
+| `cacheClear` | 只清 cache 的在途请求、有效位与统计；不是全阵列 abort；外部必须协调丢弃/取消的 refill |
+| `controlPrepareCycles/routeCycles/macCycles/mrnCycles/responseCycles` | 原 PE 统计按行导出；为 occupancy，可相互重叠，不应相加当总延迟 |
+| `benesPerformance` / cache busy、outstanding、hit/miss/refill | 原控制与存储统计，导出以便回放及资源对照 |
+
+PE FIFO/MRN reset 使用顶层 `reset`；单独 `cacheClear` 不会清 PE 命令或 buffer。SRAM 无内容 reset，使用 buffer 数据前必须先写；更换 mode 不会自动清 partial 或重排结果。正常切换配置/任务时，由外部 drain 或显式协调 reset/programming，而不是假设一个全局 clear 会中止所有部件。
+
+**Beneš 计量边界。** 第一版保留完整 `TrapezoidPERow`，所以 Beneš 模式仍包含 MFIU、源 packing、route-control/cache/solver 及真实 fabric，命令输入和原 PE 相同。没有实现纯 fabric 外部 switch-control 端口，也不能将当前数据通路面积当作“只有 Beneš 交换开关”。要测纯 fabric，应另建一个不实例化 MFIU/solver 的版本，并由外部同时提供 A/B 源、switch control、lane valid、坐标、destination、tag 和正确的 stall 对齐；该改动不属于本轮。
+
+**生成及同配置对照。**
+
+```bash
+# 新数据通路：默认 small + DSP hint=true + Beneš；三份 RTL 在 generated-datapath-small
+sbt -batch 'Compile/runMain trapezoid.GenerateTrapezoidDatapath --scale=small'
+# 原完整系统的同配置基线，另存，避免覆盖原 Crossbar 部署
+sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=small --dsp=true --distribution=benes --output=target/datapath-full-baseline'
+# 可选 Crossbar 数据通路，对应另一种资源边界
+sbt -batch 'Compile/runMain trapezoid.GenerateTrapezoidDatapath --scale=small --dsp=true --distribution=crossbar --output=target/datapath-crossbar'
+```
+
+新顶层为 `TrapezoidDatapath`，综合需读取同目录 `TrapezoidDatapath.v`、`TrapezoidSram.v`、`TrapezoidBenesRouteControl.sv`。`--dsp=true` 是原乘法信号的 `use_dsp=yes` 提示，不增加源码 DSP 寄存级，也不是实际 DSP 数的保证。原 `GenerateUnifiedEndToEndSystem` 默认仍为 Crossbar + DSP=false，与新数据通路默认配置不同，不应把原 `f9d9e9a-crossbar` 板测面积直接减去新 Beneš 数据通路面积来计算 scheduler 开销。
+
+Beneš 容量够不代表任意多播都可路由：`response.overflow` 仍可能表示真实路由失败。新顶层不自动拆批或重试，外部必须先检查 overflow，失败批次不提交部分结果，再按 A/B fiber 拆分或明确报错。回放器的固定 24 个 workload 全部无 overflow，不代表已实现任意输入的外部 retry scheduler。
+
+`--scale=scaled-paper`（一个 128-MAC PE）和 `--scale=paper`（128 行）也可用于新生成器；本轮实际生成/仿真的范围是 small，未声称完整 paper array 已通过生成、综合或实现。
+
+Vivado out-of-context 入口新增 `FPGA_TOP`，旧默认值保持 `UnifiedEndToEndSystem`：
+
+```bash
+FPGA_TOP=TrapezoidDatapath FPGA_RTL_DIR=generated-datapath-small \
+  FPGA_OUT=target/fpga-datapath-benes FPGA_PART=<实际器件> \
+  FPGA_CLOCK_NS=<原PL周期ns> FPGA_ROUTE=1 \
+  vivado -mode batch -source scripts/synth-unified-fpga.tcl
+FPGA_TOP=UnifiedEndToEndSystem FPGA_RTL_DIR=target/datapath-full-baseline \
+  FPGA_OUT=target/fpga-full-benes FPGA_PART=<同一器件> \
+  FPGA_CLOCK_NS=<同一周期ns> FPGA_ROUTE=1 \
+  vivado -mode batch -source scripts/synth-unified-fpga.tcl
+```
+
+DC 脚本也支持 `TOP_NAME=TrapezoidDatapath SYNTH_PROFILE=small scripts/scripts_trapezoid/run_dc.sh`，默认读取 `generated-datapath-small/TrapezoidDatapath.v`，输出到 `dc_output_datapath`。实际使用时仍需设置可用工艺库和时钟，不要把脚本默认 2 ns / 10 ns 当作已通过的目标频率。数据通路的公开端口很宽；这是内部硬件边界，真实上板还需要外部控制/存储/AXI wrapper，OOC 报告不包含这些 wrapper 或 host 调度资源。
+
+**外部软件回放。** 新 `DatapathReplayCycleSimulation` 编译真实四行数据通路，所有调度仅在 Scala/宿主机执行，不会综合进 RTL。默认 Beneš + DSP、16×16，测试 HS×HS、HS×MS、HS×D、MS×MS、MS×D、D×D，HS 为 1/256≈0.39% 非零，MS 为 25%，每类各跑四 mode，共 24 个 workload。它使用独立于原 7.1 的确定性合成矩阵、单个样本和 host 调度，不能用绝对周期直接比较原表的三个样本均值。
+
+每个 workload 分阶段执行：
+
+1. 清 cache，将 A/B 的实际矩阵数据打包成 32 条 128-bit line；通过 14 个公开 client 冷读一遍、热读一遍，外部双 refill driver 提供延迟/反压，验证 32 miss + 32 hit。PE 命令使用返回的 cache 数据生成，不是只旁路喂 golden 数组。
+2. 宿主机将命令分配到四个 PE：DenseIP 对单 A/B fiber 发 dense 命令；TrIP 尝试 2×2 fiber 打包，超过 16 有效乘法时由 host 拆成单 pair；TrGT 按四 subrow 组织 A 索引和 B head；TrGS 按单 A 与有序 B column 组织输入。命令保持 tag/endOfTile，独立行响应在随机反压下收集。
+3. 外部为每个返回 product 显式发 temporal MRN 请求，选择相应 bank，把旧 partial 与新 product 送入同坐标归约/merge，验证返回值和 consume。宿主机保存并反馈 old partial，不实例化 Gustavson accumulator。
+4. 各行 partial matrix 写入对应 local buffer：每条 line 分两次 byte-mask 写覆盖上下半字节，之后连续读回，验证每 bank 下一拍 Flow valid 和完整 line 数据。最后由软件将四行 partial 相加，与完整矩阵乘法 golden 比较；跨 PE 最终求和及 C DMA 不属于该 RTL。
+
+```bash
+sbt -batch 'Test/runMain trapezoid.DatapathReplayCycleSimulation --measurements=target/datapath-replay.csv'
+sbt -batch 'Test/runMain trapezoid.DatapathReplayCycleSimulation --distribution=crossbar --measurements=target/datapath-replay-crossbar.csv'
+sbt -batch 'testOnly trapezoid.TrapezoidDatapathSpec'
+```
+
+导出字段及含义：
+
+| 字段 | 计时范围 |
+| --- | --- |
+| `cacheCycles` | cold/warm 两次 cache request/response 回放，包含外部 refill 延迟与反压 |
+| `pePhaseCycles` | host 开始提交该批 PE 命令，到最后一条响应被接受，包含发射空闲和 backpressure |
+| `peWindowCycles` | 第一条 PE command 的 fire，到最后 PE response 的 fire，含首尾两拍；允许多行/多命令在途，不是单命令裸延迟 |
+| `temporalCycles` | host 逐批反馈旧 partial 并接受 temporal 响应的阶段，包括注入的反压 |
+| `bufferCycles` | 所有行/bank 的掩码写及同步读回；当前回放固定 49 cycle |
+| `replayCycles` | 从 cacheClear 开始，到最后 buffer Flow 读响应；阶段刻意串行，因此等于 1 clear cycle + cache + PE phase + temporal + buffer |
+| `commandCount/refillTransfers` | host 实际提交的总命令及外部 refill 握手数，不由公式代替仿真计时 |
+
+这些计数均来自 Verilator 时钟边沿；software 生成命令的 CPU 耗时没有转成硬件 cycle。`replayCycles` 包含所定义 host 回放策略的空闲时间，但不包含 host 计算耗时、AXI/PCIe/PS 通信、描述符/CSR 扫描、矩阵 tiling 的硬件状态机、全局 scheduler、跨行最终求和或最终 C 写响应。它既不是理想全重叠吞吐，也不是 `EndToEndCycleSimulation.totalCycles`。不应把 replay 总数与完整系统总数直接相减，宣称差值都是 scheduler 周期。
+
+原完整系统验证仍用：
+
+```bash
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=small --dsp=true --distribution=benes --samples=3 --measurements=target/datapath-full-baseline.csv'
+```
+
+该结果包含原完整系统的所有调度与最终 C 写响应，应与相同系统/输入基线比较；新数据通路不再提供“接收矩阵 descriptor 就自动 done”的接口。
+
+**本轮实测。** 默认 Beneš + DSP 和可选 Crossbar + DSP 两份数据通路各通过 24 个 RTL 回放 case，共 48 个；cache 数据、PE mode/tag/endOfTile、temporal 值和 consume、所有行/bank 的掩码写/一拍读回及软件矩阵 golden 均通过。默认 Beneš 的 `peWindowCycles`（单样本、host 固定调度，四行合计批次）为：
+
+| Category | DenseIp | TrIp | TrGt | TrGs |
+| --- | ---: | ---: | ---: | ---: |
+| HSxHS | 217 | 61 | 14 | 13 |
+| HSxMS | 216 | 60 | 16 | 10 |
+| HSxD | 213 | 59 | 16 | 13 |
+| MSxMS | 217 | 219 | 141 | 45 |
+| MSxD | 213 | 445 | 458 | 110 |
+| DxD | 217 | 217 | 1801 | 425 |
+
+同一回放的 `replayCycles`（含 cache、temporal、buffer 和回放反压）为：
+
+| Category | DenseIp | TrIp | TrGt | TrGs |
+| --- | ---: | ---: | ---: | ---: |
+| HSxHS | 320 | 166 | 119 | 115 |
+| HSxMS | 326 | 164 | 130 | 121 |
+| HSxD | 336 | 173 | 128 | 124 |
+| MSxMS | 450 | 462 | 401 | 308 |
+| MSxD | 593 | 793 | 1158 | 812 |
+| DxD | 613 | 612 | 4291 | 2919 |
+
+原始记录为 `target/datapath-replay.csv`、`target/datapath-replay-crossbar.csv`。DenseIP 固定遍历 512 个 pair/K-tile 命令，TrIP 尝试 2×2 打包且可能等待 Beneš 控制，TrGT 通过逐 head 入口、TrGS 使用直接入口，所以不能从本表推导“移除 scheduler 后恢复论文模式排序”。表中的调度、访存重叠和反压均由回放器选择，实际外部 scheduler 改动会改变周期。
+
+`TrapezoidDatapathSpec` 将新顶层的 PE/temporal/program/buffer 接口与独立原 PE/buffer 同拍驱动 6000 cycle，含随机四 mode、输入保持、输出阻塞、配置写入、中途复位、并发 temporal 请求、掩码写和同步读。逐拍 ready/valid 及有效响应字段相同，记录 2551 个 command 接受、2534 个 PE response 接受、1412 个 temporal 输出接受；差值包含中途复位及测试结束在途项，两个实现一致。测试先初始化 SRAM，未比较未写数据的随机初值。该证据针对接口连接没有额外寄存/等待，不是任意输入的形式证明。
+
+同配置的完整系统也完成 72 个 case，其全部 26 个 CSV 字段与既有 Beneš 基线相同（包括 interface trace），对照报告为 `target/datapath-full-baseline-comparison.json`；没有改动完整系统控制器来制造数据通路的加速。生成的 Beneš/Crossbar 数据通路均需在目标工具综合后才能给出 LUT/FF/BRAM/DSP、频率或功耗。本地未运行 Vivado/DC，也未重新上板；综合脚本仅完成静态流程检查。
+
+默认 Beneš 生成层次已核对：4 个 `TrapezoidPERow`、4 个 `BankedLocalBuffer`、1 个 `ClusteredReadCache`（内部 4 个 `BankedReadCache`）、4 个 MFIU、4 棵共享 MRN、8 个通用 Beneš solver、8 个 restricted controller 和 8 个真实 fabric；不含 Crossbar 和任何 scheduler/frontend/writeback。Crossbar 变体以 8 份 `OperandDistributionNetwork` 替代全部 Beneš 控制/数据模块。两版各有 cache 的 16 个同步 data/tag SRAM 和 local buffer 的 16 个 masked SRAM 实例；这些是 RTL 实例数，不等于 FPGA BRAM primitive 数。
+
+两版 `TrapezoidDatapath` 顶层均通过 Verilator lint（`--lint-only -Wno-fatal`），无 error；Beneš 有一条原 solver 的位宽 warning，Crossbar 无 warning。Vivado Tcl 和 DC launcher 分别检查了两个顶层的文件/输出路径及命令传递，使用的是 stub，不能当作真实综合成功。部署文件、源码、回放 CSV、完整系统对照及结构校验记录于 `target/datapath-deployment-manifest.json`。本轮新文件与脚本改动在工作区，未提交或推送；原 `generated-unified-small` Crossbar 部署目录保持原样。
 
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 

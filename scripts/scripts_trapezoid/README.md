@@ -62,6 +62,21 @@ The paper command is expensive. It creates the generated top under a
 
 ## Run synthesis
 
+The separately generated externally scheduled datapath is also supported:
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateTrapezoidDatapath --scale=small'
+TOP_NAME=TrapezoidDatapath SYNTH_PROFILE=small CLOCK_PERIOD_NS=2.0 \
+  scripts/scripts_trapezoid/run_dc.sh
+```
+
+This defaults to DSP hints and complete Beneš PE rows. The source is
+`generated-datapath-small/TrapezoidDatapath.v`, and reports go to
+`dc_output_datapath/small_dc_output`. Compare against a separately generated
+`UnifiedEndToEndSystem --dsp=true --distribution=benes` under the same constraints.
+The datapath has no matrix descriptor frontend, task scheduler or C writeback;
+cache arbitration, MSHRs, PE route control and local buffer ports are retained.
+
 Small:
 
 ```bash

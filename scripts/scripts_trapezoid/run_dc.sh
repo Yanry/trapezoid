@@ -5,21 +5,27 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${repo_root}"
 
 top_name="${TOP_NAME:-UnifiedEndToEndSystem}"
+rtl_family=unified
+generator=GenerateUnifiedEndToEndSystem
+if [[ "${top_name}" == TrapezoidDatapath ]]; then
+  rtl_family=datapath
+  generator=GenerateTrapezoidDatapath
+fi
 profile="${SYNTH_PROFILE:-small}"
 clock_period="${CLOCK_PERIOD_NS:-2.0}"
-output_root="${OUTPUT_ROOT:-${repo_root}/dc_output_unified}"
+output_root="${OUTPUT_ROOT:-${repo_root}/dc_output_${rtl_family}}"
 work_root="${WORK_ROOT:-${repo_root}/WORK}"
 dc_setup_file="${DC_SETUP_FILE:-${repo_root}/scripts/scripts_trapezoid/synopsys_dc.setup}"
 
 case "${profile}" in
   small)
-    default_rtl="${repo_root}/generated-unified-small/UnifiedEndToEndSystem.v"
+    default_rtl="${repo_root}/generated-${rtl_family}-small/${top_name}.v"
     ;;
   scaled-paper)
-    default_rtl="${repo_root}/generated-unified-scaled-paper/UnifiedEndToEndSystem.v"
+    default_rtl="${repo_root}/generated-${rtl_family}-scaled-paper/${top_name}.v"
     ;;
   paper)
-    default_rtl="${repo_root}/generated-unified-paper/UnifiedEndToEndSystem.v"
+    default_rtl="${repo_root}/generated-${rtl_family}-paper/${top_name}.v"
     ;;
   *)
     echo "Unsupported SYNTH_PROFILE: ${profile}" >&2
@@ -31,7 +37,7 @@ esac
 rtl_file="${RTL_FILE:-${default_rtl}}"
 if [[ ! -f "${rtl_file}" ]]; then
   echo "RTL file not found: ${rtl_file}" >&2
-  echo "Generate it first with GenerateUnifiedEndToEndSystem." >&2
+  echo "Generate it first with ${generator}." >&2
   exit 1
 fi
 

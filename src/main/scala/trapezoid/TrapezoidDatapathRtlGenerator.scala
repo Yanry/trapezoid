@@ -13,7 +13,7 @@ object GenerateTrapezoidDatapath extends App {
   require(options.keySet.subsetOf(Set("scale", "dsp", "distribution", "output")))
   val scale = options.getOrElse("scale", "small")
   val dsp = options.getOrElse("dsp", "true")
-  val distribution = options.getOrElse("distribution", "benes")
+  val distribution = options.getOrElse("distribution", if (scale == "medium") "crossbar" else "benes")
   require(Set("true", "false").contains(dsp))
   require(Set("benes", "crossbar").contains(distribution))
   val config = TrapezoidDatapathConfig(scale, dsp.toBoolean, distribution == "benes")

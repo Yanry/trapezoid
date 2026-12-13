@@ -24,12 +24,19 @@ case "${profile}" in
   scaled-paper)
     default_rtl="${repo_root}/generated-${rtl_family}-scaled-paper/${top_name}.v"
     ;;
+  medium)
+    if [[ "${top_name}" != TrapezoidDatapath ]]; then
+      echo "medium currently supports TOP_NAME=TrapezoidDatapath." >&2
+      exit 2
+    fi
+    default_rtl="${repo_root}/generated-datapath-medium/TrapezoidDatapath.v"
+    ;;
   paper)
     default_rtl="${repo_root}/generated-${rtl_family}-paper/${top_name}.v"
     ;;
   *)
     echo "Unsupported SYNTH_PROFILE: ${profile}" >&2
-    echo "Use small, scaled-paper, or paper." >&2
+    echo "Use small, medium (datapath), scaled-paper, or paper." >&2
     exit 2
     ;;
 esac

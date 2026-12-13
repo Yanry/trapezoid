@@ -1,5 +1,5 @@
 # Vivado out-of-context comparison of generated deployment RTL.
-# FPGA_TOP, FPGA_RTL_DIR, FPGA_OUT, FPGA_PART, FPGA_CLOCK_NS, FPGA_ROUTE=0/1.
+# FPGA_TOP, FPGA_SCALE, FPGA_RTL_DIR, FPGA_OUT, FPGA_PART, FPGA_CLOCK_NS, FPGA_ROUTE=0/1.
 proc env_or {name fallback} {
     if {[info exists ::env($name)] && $::env($name) ne ""} {
         return $::env($name)
@@ -8,12 +8,15 @@ proc env_or {name fallback} {
 }
 set repo_root [file dirname [file dirname [file normalize [info script]]]]
 set top [env_or FPGA_TOP UnifiedEndToEndSystem]
+set scale [env_or FPGA_SCALE small]
 if {$top ni {UnifiedEndToEndSystem TrapezoidDatapath}} {error "Unsupported FPGA_TOP: $top"}
-set default_rtl_dir [file join $repo_root generated-unified-small]
-set default_output [file join $repo_root target fpga-area-small]
+if {$scale ni {small medium scaled-paper paper}} {error "Unsupported FPGA_SCALE: $scale"}
+if {$scale eq "medium" && $top ne "TrapezoidDatapath"} {error "medium requires FPGA_TOP=TrapezoidDatapath"}
+set default_rtl_dir [file join $repo_root generated-unified-$scale]
+set default_output [file join $repo_root target fpga-area-$scale]
 if {$top eq "TrapezoidDatapath"} {
-    set default_rtl_dir [file join $repo_root generated-datapath-small]
-    set default_output [file join $repo_root target fpga-area-datapath-small]
+    set default_rtl_dir [file join $repo_root generated-datapath-$scale]
+    set default_output [file join $repo_root target fpga-area-datapath-$scale]
 }
 set rtl_dir [file normalize [env_or FPGA_RTL_DIR $default_rtl_dir]]
 set output [file normalize [env_or FPGA_OUT $default_output]]
@@ -50,6 +53,6 @@ if {$do_route} {
     write_checkpoint -force [file join $output routed.dcp]
 }
 set manifest [open [file join $output inputs.txt] w]
-puts $manifest "TOP=$top\nRTL_DIR=$rtl_dir\nPART=$part\nCLOCK_NS=$period\nROUTE=$do_route\nVIVADO=[version -short]"
+puts $manifest "TOP=$top\nSCALE=$scale\nRTL_DIR=$rtl_dir\nPART=$part\nCLOCK_NS=$period\nROUTE=$do_route\nVIVADO=[version -short]"
 close $manifest
 puts "$top FPGA comparison reports: $output"

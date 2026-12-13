@@ -6,6 +6,8 @@
 
 **2026-12-10 新增外部调度数据通路。** 在 v0.98（`f9d9e9a`）上增加独立 `TrapezoidDatapath`，不改动原完整系统：直接提供 PE 命令/响应、MRN 配置/temporal、buffer 和 cache/refill 接口，调度由外部完成。新生成器默认 **small + DSP 提示 + 完整 Beneš PE**，区别于原 Unified 生成器的默认 Crossbar、DSP=false。硬件边界、生成/综合命令和回放周期见 9.6。
 
+**2026-12-13 新增 medium 外部调度数据通路。** `--scale=medium` 为 **16 PE rows × 128 MAC/row、fiberWidth=128、Crossbar**；INT8/32-bit accumulator、8-bit coordinate、maxFibers=2、local buffer 和 cache 单体配置沿用 small。medium 默认 DSP 提示仍为 true；原 small 默认配置不改。配置差异、FIFO 分片及验证见 9.7。
+
 2026-12-02 当前工作以 `d28a8bf`（v0.92）为基线，位于 `optimize/v0.92-area` 分支；原 v0.94 保留在 `main`，未改写历史。每行恢复 A/B 两个并行 Beneš 求解器，保留 v0.94 单个求解器内部的常量布局、固定切片和四路简化，没有恢复共享求解器的串行等待。以下历史测试表仍注明各自测量日期；本轮保持周期的面积优化、验证边界和 FPGA 综合入口见 9.2。
 
 ## 1. 实现范围和术语
@@ -1062,6 +1064,92 @@ sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=small --dsp=t
 默认 Beneš 生成层次已核对：4 个 `TrapezoidPERow`、4 个 `BankedLocalBuffer`、1 个 `ClusteredReadCache`（内部 4 个 `BankedReadCache`）、4 个 MFIU、4 棵共享 MRN、8 个通用 Beneš solver、8 个 restricted controller 和 8 个真实 fabric；不含 Crossbar 和任何 scheduler/frontend/writeback。Crossbar 变体以 8 份 `OperandDistributionNetwork` 替代全部 Beneš 控制/数据模块。两版各有 cache 的 16 个同步 data/tag SRAM 和 local buffer 的 16 个 masked SRAM 实例；这些是 RTL 实例数，不等于 FPGA BRAM primitive 数。
 
 两版 `TrapezoidDatapath` 顶层均通过 Verilator lint（`--lint-only -Wno-fatal`），无 error；Beneš 有一条原 solver 的位宽 warning，Crossbar 无 warning。Vivado Tcl 和 DC launcher 分别检查了两个顶层的文件/输出路径及命令传递，使用的是 stub，不能当作真实综合成功。部署文件、源码、回放 CSV、完整系统对照及结构校验记录于 `target/datapath-deployment-manifest.json`。本轮新文件与脚本改动在工作区，未提交或推送；原 `generated-unified-small` Crossbar 部署目录保持原样。
+
+## 9.7 Medium：16 行 × 128 MAC、Crossbar（2026-12-13）
+
+本轮从 `6949b3b`（分离 PE row 的 v0.99）继续，扩展的是外部调度 `TrapezoidDatapath`，不是重新接入 Unified scheduler。用户确认 fiberWidth 也由 8 扩为 128。`16×128` 表示物理 PE 行数与每行 MAC 数，不表示矩阵必须为 16×128，也不代表论文 128×128 全阵列。
+
+| 配置 | small 数据通路 | medium 数据通路 |
+| --- | ---: | ---: |
+| PE rows | 4 | 16 |
+| MAC/row | 16 | 128 |
+| 总乘法器 | 64 | 2048 |
+| fiberWidth | 8 | 128 |
+| maxFibers（A/B 各自上限） | 2 | 2 |
+| 数据/累加/坐标位宽 | 8/32/8 | 8/32/8 |
+| outputLanes / cacheLineWords | 4/4 | 4/4 |
+| local bank 数/每 line word 数/depth | 4/4/32 | 4/4/32 |
+| local buffer/row | 2 KiB | 2 KiB |
+| local buffer 总容量 | 8 KiB | 32 KiB |
+| command FIFO / route FIFO | 深度 4 / 2，均 latency=1 | 同左，宽命令用同步切片 |
+| responseFifoDepth | 2 | 2 |
+| MRN levels / spatial arithmetic nodes per row | 4 / 15 | 7 / 127 |
+| cache client / cluster / 总 bank | 14/4/8 | 14/4/8 |
+| cache data 容量 / line | 8 KiB / 128 bit | 8 KiB / 128 bit |
+| 每 bank MSHR / refill channel | 2/2 | 2/2 |
+| datapath 生成器默认分发网络 | Beneš（可指定 Crossbar） | Crossbar（可显式指定 Beneš 对照） |
+| DSP 提示默认 | true | true |
+
+medium 从实际生成器的 small sizing 复制，仅改 peRows/macLanes/fiberWidth 及宽命令缓冲实现标志；没有复制 `TrapezoidConfig.paper` 的 INT32、72-bit accumulator、16-word line、大缓存、深 FIFO 或 128 行。`TrapezoidConfig.small` 自身是另一个旧默认 sizing，本表的 small 指 `TrapezoidDatapathConfig("small")`。cache client 数保持 14，因为外部调度的数据通路不要求每行绑定专属 cache client；外部可复用这些端口，多行扩展不会自动增加 cache 带宽。
+
+保持 `cacheLineWords=4` 也意味着当前 Gustavson PE 命令一次仍只有四个 B operand：TrGT/TrGS 单命令不会自动使用全部 128 个 multiplier。128 路全宽主要由 DenseIP/TrIP 的 MFIU 分发路径使用；四 temporal subrow 的 A 索引间距从 4 变成 32。若后续目标是让 Gustavson 也满用 128 lane，需要另行扩展 B 输入/分发和 MRN ingress，不能把本轮 2048 个物理乘法器数直接当作四模式都能持续达到的乘法吞吐。
+
+**流水和 FIFO。** 原 `macLanes > 64` 分支会自动采用 paper 的两级入口寄存器和一级 route 寄存器。本轮新增 `useWidePePipeline`（旧配置默认 true），仅 medium 设为 false，以继续使用 small 的 command FIFO 深度 4、route FIFO 深度 2 和一拍首项延迟。MRN 按 128 lane 自然扩为 7 级；无 temporal 抢占和 backpressure 的 IP 基线为含接受拍 12 拍（原 small 为 9），所以扩大硬件不代表单命令延迟保持 small 的拍数。响应 FIFO 和 temporal 仲裁不变。
+
+medium 的 union command 为 4651 bit（7-bit 公共头 + max(4644-bit TrIP, 3328-bit Gustavson)）；SpinalHDL 1.7 拒绝单个超过 4096-bit 的位向量。`PERowCommandFifo` 对此分成 2048/2048/555-bit 三份深度 4、latency=1 的 FIFO，按每个字段的位区间打包/解包，避免构造一个超宽 asBits。所有 slice 同拍入队/出队，顶层 ready/valid 以整条命令为单位。每项仍独立保存 mode/endOfTile/tag；这是宽字的物理切片，不是多条命令、串行传送或新增流水。small 的 523-bit FIFO 路径原样保留。
+
+**生成 medium。**
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateTrapezoidDatapath --scale=medium'
+# 等价的显式配置
+sbt -batch 'Compile/runMain trapezoid.GenerateTrapezoidDatapath --scale=medium --distribution=crossbar --dsp=true'
+# 如果需要 LUT multiplier 对照，另存目录
+sbt -batch 'Compile/runMain trapezoid.GenerateTrapezoidDatapath --scale=medium --distribution=crossbar --dsp=false --output=target/datapath-medium-lut'
+```
+
+输出到 `generated-datapath-medium/TrapezoidDatapath.v`，须同时读取同目录 SRAM 和 Beneš dependency 文件。Crossbar 顶层不实例化任何 Beneš solver/fabric；仅保留依赖文件以兼容现有综合脚本。新的 medium 配置当前只适用于数据通路/外部回放；`GenerateUnifiedEndToEndSystem --scale=medium` 尚不是已实现入口，不应将 medium 输入原完整系统 sizing 函数。
+
+DC 支持 `TOP_NAME=TrapezoidDatapath SYNTH_PROFILE=medium scripts/scripts_trapezoid/run_dc.sh`，输出 `dc_output_datapath/medium_dc_output`。Vivado 脚本新增 `FPGA_SCALE`（默认 small），支持：
+
+```bash
+FPGA_TOP=TrapezoidDatapath FPGA_SCALE=medium \
+  FPGA_OUT=target/fpga-datapath-medium FPGA_PART=<实际器件> \
+  FPGA_CLOCK_NS=<原PL周期ns> FPGA_ROUTE=1 \
+  vivado -mode batch -source scripts/synth-unified-fpga.tcl
+```
+
+原 small RTL 目录和脚本默认值继续保留。16×128 意味着 32 倍乘法器数量、32 份 128×128 A/B Crossbar 与 16 棵 127-node MRN，外部宽端口也增加；2048 个 multiplier 的 DSP 提示不能直接等同于最终 DSP primitive 数。是否能放入目标器件、固定时钟是否通过、cache 是否成为瓶颈，需要实际综合/布局布线及 workload 测量，不能用生成成功推断可上板。
+
+**验证入口。**
+
+```bash
+sbt -batch 'testOnly trapezoid.MediumDatapathSpec trapezoid.PERowCommandFifoSpec trapezoid.PERowStorageEquivalenceSpec'
+sbt -batch 'Test/runMain trapezoid.DatapathReplayCycleSimulation --scale=medium --measurements=target/datapath-replay-medium.csv'
+```
+
+`MediumDatapathSpec` 检查 medium 的缓存配置与 small 完全相同，使用随机四模式命令、阻塞和中途复位验证切片 FIFO 与原 small-style FIFO 的 ready/valid 时序，并比对全部 mode 有效 payload。单 medium PE 使用 -128×-128 的 128 项点积，验证 128 个 MAC 的和为 2097152（32-bit），并用随 coordinate 变化的 signed INT8 值核对源索引分发；另验证跨 64-lane 边界的 sparse mask、完整 8-bit 输出坐标、tag/endOfTile、12 拍 IP 基线及连续 17 拍响应阻塞保持。两条 A fiber × 两条 B fiber 的满 128-MAC 用例进一步验证全部源槽及四个输出坐标。
+
+medium 外部回放仍使用原 small 的 16×16、单样本、六类稀疏度矩阵，便于检查同一驱动与 cache/buffer 协议；每条 fiber 用零补齐到 128，因此该回放不是 128×128 性能或全 lane 利用率测试。所有 16 行均参与 DenseIP/TrIP 批次，HS Gustavson 仅有少量命令时部分行自然空闲。buffer 每行仍存 16×16 partial，符合 2 KiB 容量；不把更大 partial matrix 静默写回同一地址。整条 128-lane 的有效运算由上述 PE 定向用例覆盖，实际大矩阵性能需另行规划外部切块和容量策略。
+
+medium 回放以 `/*verilator hier_block*/` 标记真实 PE RTL，使用 Verilator 分层编译，避免同时展平 16 份 128-lane 网络的内存峰值。每个 PE 的状态仍独立、cache/refill/buffer 仍为真实 RTL；没有将周期替换为软件公式。该标记只写入 `simWorkspace/medium-datapath-rtl` 的仿真副本，发布的 `generated-datapath-medium` 不带此标记。单独 lint 选择真实 `TrapezoidPERow`，完整 medium 顶层的检查由分层 Verilator 构建与回放完成；不宣称已完成一次低内存的全顶层展平 lint。
+
+**本轮实测（2026-12-13）。** 完整 16×128 medium Crossbar 顶层的 Verilator 构建和 24 个矩阵回放全部通过。移除上述分层标记后，仿真源与发布 RTL 逐字节相同；发布顶层 SHA-256 为 `3ff208d34e15e2545ffdcafa3833527791b49fbc385fdf8cf9b592ceac2573e9`。层次展开核对为 16 PE、16 local buffer、32 Crossbar、4 banked cache，Beneš solver/fabric 和外部调度器实例均为 0。SRAM 依赖文件与源码一致，实际 DSP/BRAM primitive 数仍需综合确认。
+
+下表只列 `replayCycles`，原始分阶段计数在 `target/datapath-replay-medium.csv`。计时为 `1 拍 cache clear + cacheCycles + pePhaseCycles + temporalCycles + bufferCycles`；软件串行组织各阶段，软件运行耗时不计入周期，没有 Unified 描述符/CSR/DMA/C 写响应阶段。
+
+| 16×16 回放矩阵 | DenseIP | TrIP | TrGT | TrGS |
+| --- | ---: | ---: | ---: | ---: |
+| HS × HS | 143 | 126 | 120 | 118 |
+| HS × MS | 140 | 126 | 130 | 124 |
+| HS × D | 141 | 130 | 133 | 128 |
+| MS × MS | 177 | 152 | 203 | 170 |
+| MS × D | 178 | 156 | 378 | 292 |
+| D × D | 175 | 163 | 1162 | 817 |
+
+每个 case 验证 32 次 cold refill、32 次 warm hit，以及反压下的命令/响应顺序、temporal 累加和所有行本地 buffer 的掩码写入/同步读回。该表反映当前外部回放策略、16×16 输入和保留的四 B operand 命令宽度，不代表论文模式排名或 128×128 矩阵吞吐。DC/Vivado 仅完成脚本路径/参数静态检查，尚无 medium 综合、布线或上板资源结果。
+
+`MediumDatapathSpec` 最终 3 项全部通过；原 `PERowCommandFifoSpec` 和 `PERowStorageEquivalenceSpec` 两项也通过。small Crossbar 重新生成到 `target/medium-small-regression`，未覆盖原发布目录；其 24 个回放结果与原 `target/datapath-replay-crossbar.csv` 的全部 12 列逐项相同，CSV 逐字节一致，周期增加项为 0，SHA-256 均为 `f73da08114dcaa4e8de41204aeee5a6cca313fc658014f0a44c04feb300e91b3`。对照记录为 `target/medium-small-comparison.json`；配置、生成文件哈希、层次和验证边界记录为 `target/medium-deployment-manifest.json`。
 
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 

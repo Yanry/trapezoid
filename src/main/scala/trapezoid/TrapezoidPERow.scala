@@ -209,7 +209,7 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   }
 
   // Stage 0: preserve descriptor timing/depth while sharing operand storage.
-  val inputStage = if (cfg.macLanes > 64) {
+  val inputStage = if (cfg.macLanes > 64 && cfg.useWidePePipeline) {
     // Paper commands are tens of kilobits wide. Two elastic register stages
     // avoid flattening that payload into a single oversized FIFO RAM word.
     io.command.m2sPipe().m2sPipe()
@@ -573,7 +573,7 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   inputStage.ready := routeInput.ready && routeControlsReady
   routeCommit := routeInput.fire
   routedOverflow := routed.overflow
-  val routeStage = if (cfg.macLanes > 64) {
+  val routeStage = if (cfg.macLanes > 64 && cfg.useWidePePipeline) {
     routeInput.m2sPipe()
   } else {
     val fifo = new StreamFifoLowLatency(

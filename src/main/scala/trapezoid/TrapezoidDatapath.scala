@@ -12,11 +12,20 @@ case class TrapezoidDatapathConfig(core: TrapezoidConfig, clusters: CacheCluster
 }
 
 object TrapezoidDatapathConfig {
-  def apply(scale: String = "small", preferDspMultipliers: Boolean = true,
-      useBenesDistribution: Boolean = true): TrapezoidDatapathConfig = {
+  def apply(scale: String = "small", preferDspMultipliers: Boolean = true): TrapezoidDatapathConfig =
+    apply(scale, preferDspMultipliers, useBenesDistribution = scale != "medium")
+
+  def apply(scale: String, preferDspMultipliers: Boolean,
+      useBenesDistribution: Boolean): TrapezoidDatapathConfig = {
     // Reuse dimensions only; none of the system frontends are instantiated.
-    val system = UnifiedEndToEndRtlConfig(scale, preferDspMultipliers, useBenesDistribution)
-    TrapezoidDatapathConfig(system.core, system.clusters)
+    if (scale == "medium") {
+      val small = UnifiedEndToEndRtlConfig("small", preferDspMultipliers, useBenesDistribution)
+      TrapezoidDatapathConfig(small.core.copy(peRows = 16, macLanes = 128,
+        fiberWidth = 128, useWidePePipeline = false), small.clusters)
+    } else {
+      val system = UnifiedEndToEndRtlConfig(scale, preferDspMultipliers, useBenesDistribution)
+      TrapezoidDatapathConfig(system.core, system.clusters)
+    }
   }
 }
 

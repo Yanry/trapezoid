@@ -24,7 +24,9 @@ case class TrapezoidConfig(
     responseFifoDepth: Int = 2,
     preferDspMultipliers: Boolean = false,
     // Elaboration-time choice; never instantiate both networks in one PE row.
-    useBenesDistribution: Boolean = false
+    useBenesDistribution: Boolean = false,
+    // Wide paper commands may use register elasticity; medium retains small FIFOs.
+    useWidePePipeline: Boolean = true
 ) {
   require(dataWidth > 0)
   require(fiberWidth >= 2)

@@ -77,6 +77,20 @@ This defaults to DSP hints and complete Beneš PE rows. The source is
 The datapath has no matrix descriptor frontend, task scheduler or C writeback;
 cache arbitration, MSHRs, PE route control and local buffer ports are retained.
 
+The medium datapath has 16 PE rows x 128 INT8 MAC lanes, 128-coordinate fibers,
+and defaults to Crossbar + DSP hints. Buffer sizing per row, cache dimensions,
+and command/route FIFO depth/latency match the generated small datapath:
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateTrapezoidDatapath --scale=medium'
+TOP_NAME=TrapezoidDatapath SYNTH_PROFILE=medium \
+  scripts/scripts_trapezoid/run_dc.sh
+```
+
+RTL is under `generated-datapath-medium`, reports under
+`dc_output_datapath/medium_dc_output`. Medium is currently an external-scheduler
+datapath profile; the Unified system generator does not accept `medium`.
+
 Small:
 
 ```bash

@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
 import scala.collection.mutable
 import scala.util.Random
+import scala.sys.process.Process
 
 /** External software scheduling of real RTL; contains no synthesizable mapper.
   * Timed phases are deliberately serialized and are not a system benchmark.
@@ -16,12 +17,36 @@ object DatapathReplayCycleSimulation extends App {
     require(parts.length == 2, s"expected --name=value: $argument")
     parts(0) -> parts(1)
   }.toMap
-  require(options.keySet.subsetOf(Set("distribution", "dsp", "measurements")))
-  val distribution = options.getOrElse("distribution", "benes")
+  require(options.keySet.subsetOf(Set("scale", "distribution", "dsp", "measurements")))
+  val scale = options.getOrElse("scale", "small")
+  require(Set("small", "medium").contains(scale), "replay supports small or medium")
+  // Fedora installs the executable outside VERILATOR_ROOT. Hierarchical
+  // Verilation launches it recursively; use the same compatibility layout as
+  // the paper simulations, without changing the system installation.
+  if (scale == "medium" && !sys.env.contains("TRAPEZOID_MEDIUM_REPLAY_WORKER") &&
+      Files.exists(Paths.get("/usr/bin/verilator_bin")) &&
+      Files.exists(Paths.get("/usr/share/verilator/include"))) {
+    val root = Paths.get("simWorkspace", "verilator-root").toAbsolutePath.normalize()
+    val bin = root.resolve("bin")
+    Files.createDirectories(bin)
+    def ensureLink(link: java.nio.file.Path, target: java.nio.file.Path): Unit =
+      if (!Files.exists(link)) Files.createSymbolicLink(link, target)
+    ensureLink(root.resolve("include"), Paths.get("/usr/share/verilator/include"))
+    ensureLink(bin.resolve("verilator_bin"), Paths.get("/usr/bin/verilator_bin"))
+    for (tool <- Seq("verilator_includer", "verilator_ccache_report", "verilator_difftree"))
+      ensureLink(bin.resolve(tool), Paths.get("/usr/share/verilator/bin", tool))
+    val status = Process(Seq(
+      Paths.get(System.getProperty("java.home"), "bin", "java").toString,
+      "-Xmx16G", "-cp", System.getProperty("java.class.path"),
+      "trapezoid.DatapathReplayCycleSimulation") ++ args, None,
+      "TRAPEZOID_MEDIUM_REPLAY_WORKER" -> "1", "VERILATOR_ROOT" -> root.toString).!
+    sys.exit(status)
+  }
+  val distribution = options.getOrElse("distribution", if (scale == "medium") "crossbar" else "benes")
   val dsp = options.getOrElse("dsp", "true")
   require(Set("benes", "crossbar").contains(distribution))
   require(Set("true", "false").contains(dsp))
-  val config = TrapezoidDatapathConfig("small", dsp.toBoolean, distribution == "benes")
+  val config = TrapezoidDatapathConfig(scale, dsp.toBoolean, distribution == "benes")
   val cfg = config.core
   val cacheCfg = config.clusters.cache
   val dimension = 16
@@ -33,7 +58,28 @@ object DatapathReplayCycleSimulation extends App {
     .addSimulatorFlag("-CFLAGS -std=c++14")
     .addSimulatorFlag("-LDFLAGS -std=c++14")
 
-  simConfig.compile(new TrapezoidDatapath(config)).doSim { dut =>
+  val compiled = if (scale == "medium") {
+    // Compile the identical RTL with each repeated PE as a Verilator block.
+    // Flattening sixteen 128-lane crossbars at once exceeds workstation RAM.
+    val directory = Paths.get("simWorkspace", "medium-datapath-rtl").toAbsolutePath
+    Files.createDirectories(directory)
+    val report = SpinalConfig(targetDirectory = directory.toString,
+      oneFilePerComponent = false).generateVerilog(new TrapezoidDatapath(config))
+    val path = directory.resolve("TrapezoidDatapath.v")
+    val rtl = new String(Files.readAllBytes(path), StandardCharsets.UTF_8)
+    val declaration = rtl.indexOf("module TrapezoidPERow (")
+    require(declaration >= 0)
+    val headerEnd = rtl.indexOf(");", declaration) + 2
+    Files.write(path, (rtl.take(headerEnd) + "\n  /*verilator hier_block*/" +
+      rtl.drop(headerEnd)).getBytes(StandardCharsets.UTF_8))
+    simConfig.addSimulatorFlag("--hierarchical")
+      .addSimulatorFlag("--verilate-jobs 1")
+      .addSimulatorFlag("--build-dep-bin /usr/bin/verilator_bin")
+      .addSimulatorFlag("--output-split 20000")
+      .addSimulatorFlag("--output-split-cfuncs 20000")
+      .compile(report)
+  } else simConfig.compile(new TrapezoidDatapath(config))
+  compiled.doSim { dut =>
     val modes = Vector(TrapezoidDataflow.DenseIp, TrapezoidDataflow.TrIp,
       TrapezoidDataflow.TrGt, TrapezoidDataflow.TrGs)
     dut.clockDomain.forkStimulus(10)
@@ -222,7 +268,8 @@ object DatapathReplayCycleSimulation extends App {
                row <- 0 until dimension by 2; column <- 0 until dimension by 2) {
             val pairs = for (r <- row until row + 2; c <- column until column + 2) yield (r, c)
             val count = pairs.map { case (r, c) =>
-              (base until base + cfg.fiberWidth).count(k => a(r)(k) != 0 && b(k)(c) != 0)
+              (base until scala.math.min(dimension, base + cfg.fiberWidth))
+                .count(k => a(r)(k) != 0 && b(k)(c) != 0)
             }.sum
             if (count <= cfg.macLanes) tasks += Task(Vector(row, row + 1), Vector(column, column + 1), base)
             else pairs.foreach { case (r, c) => tasks += Task(Vector(r), Vector(c), base) }
@@ -245,7 +292,8 @@ object DatapathReplayCycleSimulation extends App {
           command.endOfTile #= last
           if (mode == TrapezoidDataflow.DenseIp || mode == TrapezoidDataflow.TrIp) {
             for ((matrixRow, index) <- task.aRows.zipWithIndex) {
-              val values = (task.base until task.base + cfg.fiberWidth).map(k => a(matrixRow)(k))
+              val values = (task.base until task.base + cfg.fiberWidth)
+                .map(k => if (k < dimension) a(matrixRow)(k) else 0)
               val mask = values.zipWithIndex.filter { case (v, _) => v != 0 || mode == TrapezoidDataflow.DenseIp }
                 .foldLeft(BigInt(0)) { case (bits, (_, coordinate)) => bits.setBit(coordinate) }
               command.trip.a(index).valid #= true
@@ -255,7 +303,8 @@ object DatapathReplayCycleSimulation extends App {
               for ((value, offset) <- packed.zipWithIndex) command.trip.a(index).values(offset) #= value
             }
             for ((matrixColumn, index) <- task.bColumns.zipWithIndex) {
-              val values = (task.base until task.base + cfg.fiberWidth).map(k => b(k)(matrixColumn))
+              val values = (task.base until task.base + cfg.fiberWidth)
+                .map(k => if (k < dimension) b(k)(matrixColumn) else 0)
               val mask = values.zipWithIndex.filter { case (v, _) => v != 0 || mode == TrapezoidDataflow.DenseIp }
                 .foldLeft(BigInt(0)) { case (bits, (_, coordinate)) => bits.setBit(coordinate) }
               command.trip.b(index).valid #= true
@@ -436,7 +485,8 @@ object DatapathReplayCycleSimulation extends App {
     }
     assert(pending.isEmpty && held.forall(_.isEmpty))
   }
-  val path = Paths.get(options.getOrElse("measurements", "target/datapath-replay.csv"))
+  val path = Paths.get(options.getOrElse("measurements",
+    if (scale == "medium") "target/datapath-replay-medium.csv" else "target/datapath-replay.csv"))
     .toAbsolutePath.normalize()
   Files.createDirectories(path.getParent)
   val header = "category,mode,distribution,dspHint,commandCount,cacheCycles,pePhaseCycles,peWindowCycles,temporalCycles,bufferCycles,replayCycles,refillTransfers"

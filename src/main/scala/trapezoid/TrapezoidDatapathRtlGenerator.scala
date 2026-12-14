@@ -15,9 +15,9 @@ object GenerateTrapezoidDatapath extends App {
   val dsp = options.getOrElse("dsp", "true")
   val distribution = options.getOrElse("distribution", if (scale == "medium") "crossbar" else "benes")
   require(Set("true", "false").contains(dsp))
-  require(Set("benes", "crossbar").contains(distribution))
-  val config = TrapezoidDatapathConfig(scale, dsp.toBoolean, distribution == "benes")
-  val output = Paths.get(options.getOrElse("output", s"generated-datapath-$scale"))
+  val config = TrapezoidDatapathConfig.forDistribution(scale, dsp.toBoolean, distribution)
+  val suffix = if (distribution == "external-benes") "-external-benes" else ""
+  val output = Paths.get(options.getOrElse("output", s"generated-datapath-$scale$suffix"))
     .toAbsolutePath.normalize()
   Files.createDirectories(output)
   SpinalConfig(mode = Verilog, targetDirectory = output.toString,
@@ -29,4 +29,6 @@ object GenerateTrapezoidDatapath extends App {
   println(s"TrapezoidDatapath: ${config.core.peRows} rows x ${config.core.macLanes} MAC, " +
     s"$distribution, DSP hint=$dsp, ${config.clusters.clusterCount} cache clusters")
   println(s"RTL: $output; scheduling/refill service are external")
+  println(s"Multiplier hints per row: DSP=${if (dsp.toBoolean) config.core.macLanes - config.core.lutMultipliersPerRow else 0}, " +
+    s"forced LUT=${config.core.lutMultipliersPerRow}; physical utilization requires synthesis")
 }

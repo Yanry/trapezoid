@@ -26,7 +26,9 @@ case class TrapezoidConfig(
     // Elaboration-time choice; never instantiate both networks in one PE row.
     useBenesDistribution: Boolean = false,
     // Wide paper commands may use register elasticity; medium retains small FIFOs.
-    useWidePePipeline: Boolean = true
+    useWidePePipeline: Boolean = true,
+    externalBenesControl: Boolean = false,
+    lutMultipliersPerRow: Int = 0
 ) {
   require(dataWidth > 0)
   require(fiberWidth >= 2)
@@ -47,6 +49,9 @@ case class TrapezoidConfig(
     "local buffer width must be a power of two and cover all TrIP fibers")
   require(localDepthPerBank >= 2)
   require(responseFifoDepth >= 1)
+  require(!externalBenesControl || useBenesDistribution,
+    "external controls require the Benes data fabric")
+  require(lutMultipliersPerRow >= 0 && lutMultipliersPerRow <= macLanes)
   require(accumulatorWidth >= 2 * dataWidth + log2Up(macLanes),
     "accumulator is too narrow for a full-lane dot product")
 

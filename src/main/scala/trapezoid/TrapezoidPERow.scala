@@ -276,9 +276,29 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   val routeCommit = Bool()
   val routedOverflow = Bool()
   // Exposed only for legacy Beneš fault-injection tests.
-  val aResult = if (cfg.useBenesDistribution) Reg(BenesRouteControlResult(cfg)) else null
-  val bResult = if (cfg.useBenesDistribution) Reg(BenesRouteControlResult(cfg)) else null
-  if (cfg.useBenesDistribution) {
+  val aResult = if (cfg.useBenesDistribution && !cfg.externalBenesControl)
+    Reg(BenesRouteControlResult(cfg)) else null
+  val bResult = if (cfg.useBenesDistribution && !cfg.externalBenesControl)
+    Reg(BenesRouteControlResult(cfg)) else null
+  if (cfg.externalBenesControl) {
+    // The scheduler supplies verified controls for these exact MFIU masks.
+    // Controls and fibers share the atomic descriptor FIFO and backpressure.
+    val aBenesFabric = new BenesDistributionFabric(cfg)
+    val bBenesFabric = new BenesDistributionFabric(cfg)
+    aBenesFabric.io.controls := input.trip.aControls
+    bBenesFabric.io.controls := input.trip.bControls
+    for (lane <- 0 until cfg.macLanes) {
+      aBenesFabric.io.sources(lane) := mfiu.io.aSources(lane).asBits ## mfiu.io.aSourceValid(lane)
+      bBenesFabric.io.sources(lane) := mfiu.io.bSources(lane).asBits ## mfiu.io.bSourceValid(lane)
+      aDistributed(lane) := aBenesFabric.io.outputs(lane)(cfg.dataWidth downto 1).asSInt
+      bDistributed(lane) := bBenesFabric.io.outputs(lane)(cfg.dataWidth downto 1).asSInt
+    }
+    routeControlsReady := True
+    aRouteRoutable := True
+    bRouteRoutable := True
+    // No online search, fast-control generator, route cache or wait state.
+    io.benesPerformance := BenesPerformanceCounters().getZero
+  } else if (cfg.useBenesDistribution) {
     val aBenesControls: BenesRouteControlGenerator =
       if (cfg.macLanes > 16) new PipelinedBenesRouteControlGenerator(cfg)
       else new BenesRouteControlGenerator(cfg)
@@ -600,7 +620,9 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
     multiplied.laneAFiber(lane) := route.laneAFiber(lane)
     multiplied.laneBFiber(lane) := route.laneBFiber(lane)
     val laneProduct = route.laneAOperand(lane) * route.laneBOperand(lane)
-    if (cfg.preferDspMultipliers) laneProduct.addAttribute("use_dsp", "yes")
+    if (lane >= cfg.macLanes - cfg.lutMultipliersPerRow)
+      laneProduct.addAttribute("use_dsp", "no")
+    else if (cfg.preferDspMultipliers) laneProduct.addAttribute("use_dsp", "yes")
     multiplied.product(lane) := Mux(route.laneValid(lane),
       laneProduct.resize(cfg.accumulatorWidth), S(0, cfg.accumulatorWidth bits))
   }

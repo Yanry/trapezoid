@@ -91,6 +91,24 @@ RTL is under `generated-datapath-medium`, reports under
 `dc_output_datapath/medium_dc_output`. Medium is currently an external-scheduler
 datapath profile; the Unified system generator does not accept `medium`.
 
+For the medium external-control Beneš variant (120 DSP-hinted + 8 forced-LUT
+INT8 products per row), generate into its separate directory and explicitly
+select that RTL for synthesis:
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateTrapezoidDatapath --scale=medium --distribution=external-benes --dsp=true'
+TOP_NAME=TrapezoidDatapath SYNTH_PROFILE=medium \
+  RTL_FILE="$PWD/generated-datapath-medium-external-benes/TrapezoidDatapath.v" \
+  OUTPUT_ROOT="$PWD/dc_output_datapath_external_benes" \
+  scripts/scripts_trapezoid/run_dc.sh
+```
+
+Host code must supply verified 1664-bit A/B controls in each IP command and
+split unroutable batches. `ExternalBenesSchedule` provides the software model;
+this profile instantiates no online solver or route-control cache. See section
+9.8 of `TRAPEZOID_IMPLEMENTATION.md`. DSP attributes require implementation
+reports to confirm physical utilization; generation is not a device fit test.
+
 Small:
 
 ```bash

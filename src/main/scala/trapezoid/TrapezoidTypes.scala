@@ -14,6 +14,9 @@ case class CompressedFiber(cfg: TrapezoidConfig) extends Bundle {
 case class TrIpPayload(cfg: TrapezoidConfig) extends Bundle {
   val a = Vec(CompressedFiber(cfg), cfg.maxFibers)
   val b = Vec(CompressedFiber(cfg), cfg.maxFibers)
+  // Elaboration-time fields: old command ABIs are unchanged.
+  val aControls = if (cfg.externalBenesControl) Bits(cfg.benesControlWidth bits) else null
+  val bControls = if (cfg.externalBenesControl) Bits(cfg.benesControlWidth bits) else null
 }
 
 /** A nonzero retained in a PE-row A register for Gustavson modes. */
@@ -56,7 +59,8 @@ case class StoredPERowCommand(cfg: TrapezoidConfig) extends Bundle {
   val endOfTile = Bool()
   val responseTag = UInt(cfg.responseTagWidth bits)
   private val tripWidth = 2 * cfg.maxFibers *
-    (1 + cfg.coordinateWidth + cfg.fiberWidth + cfg.fiberWidth * cfg.dataWidth)
+    (1 + cfg.coordinateWidth + cfg.fiberWidth + cfg.fiberWidth * cfg.dataWidth) +
+    (if (cfg.externalBenesControl) 2 * cfg.benesControlWidth else 0)
   private val gustWidth = cfg.macLanes * (1 + 2 * cfg.coordinateWidth + cfg.dataWidth) +
     cfg.cacheLineWords * (1 + cfg.aRegisterIndexWidth +
       2 * cfg.coordinateWidth + cfg.dataWidth)

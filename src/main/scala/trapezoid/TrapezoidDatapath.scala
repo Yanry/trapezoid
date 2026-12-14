@@ -12,6 +12,16 @@ case class TrapezoidDatapathConfig(core: TrapezoidConfig, clusters: CacheCluster
 }
 
 object TrapezoidDatapathConfig {
+  def forDistribution(scale: String, preferDspMultipliers: Boolean,
+      distribution: String): TrapezoidDatapathConfig = {
+    require(Set("benes", "crossbar", "external-benes").contains(distribution))
+    val base = apply(scale, preferDspMultipliers, useBenesDistribution = distribution != "crossbar")
+    if (distribution == "external-benes") {
+      require(scale == "medium", "external-benes deployment currently supports medium")
+      base.copy(core = base.core.copy(externalBenesControl = true, lutMultipliersPerRow = 8))
+    } else base
+  }
+
   def apply(scale: String = "small", preferDspMultipliers: Boolean = true): TrapezoidDatapathConfig =
     apply(scale, preferDspMultipliers, useBenesDistribution = scale != "medium")
 

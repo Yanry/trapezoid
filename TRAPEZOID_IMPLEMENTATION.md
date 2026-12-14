@@ -8,6 +8,8 @@
 
 **2026-12-13 新增 medium 外部调度数据通路。** `--scale=medium` 为 **16 PE rows × 128 MAC/row、fiberWidth=128、Crossbar**；INT8/32-bit accumulator、8-bit coordinate、maxFibers=2、local buffer 和 cache 单体配置沿用 small。medium 默认 DSP 提示仍为 true；原 small 默认配置不改。配置差异、FIFO 分片及验证见 9.7。
 
+**2026-12-14 新增 medium external-benes 变体。** 保留 PL 内 MFIU、A/B Beneš 交换网络，将控制字生成移到外部；每行 120 条乘法 lane 提示 DSP、8 条强制 LUT。该变体独立生成，原 medium Crossbar 默认值和发布目录保留。接口与验证边界见 9.8。
+
 2026-12-02 当前工作以 `d28a8bf`（v0.92）为基线，位于 `optimize/v0.92-area` 分支；原 v0.94 保留在 `main`，未改写历史。每行恢复 A/B 两个并行 Beneš 求解器，保留 v0.94 单个求解器内部的常量布局、固定切片和四路简化，没有恢复共享求解器的串行等待。以下历史测试表仍注明各自测量日期；本轮保持周期的面积优化、验证边界和 FPGA 综合入口见 9.2。
 
 ## 1. 实现范围和术语
@@ -1150,6 +1152,83 @@ medium 回放以 `/*verilator hier_block*/` 标记真实 PE RTL，使用 Verilat
 每个 case 验证 32 次 cold refill、32 次 warm hit，以及反压下的命令/响应顺序、temporal 累加和所有行本地 buffer 的掩码写入/同步读回。该表反映当前外部回放策略、16×16 输入和保留的四 B operand 命令宽度，不代表论文模式排名或 128×128 矩阵吞吐。DC/Vivado 仅完成脚本路径/参数静态检查，尚无 medium 综合、布线或上板资源结果。
 
 `MediumDatapathSpec` 最终 3 项全部通过；原 `PERowCommandFifoSpec` 和 `PERowStorageEquivalenceSpec` 两项也通过。small Crossbar 重新生成到 `target/medium-small-regression`，未覆盖原发布目录；其 24 个回放结果与原 `target/datapath-replay-crossbar.csv` 的全部 12 列逐项相同，CSV 逐字节一致，周期增加项为 0，SHA-256 均为 `f73da08114dcaa4e8de41204aeee5a6cca313fc658014f0a44c04feb300e91b3`。对照记录为 `target/medium-small-comparison.json`；配置、生成文件哈希、层次和验证边界记录为 `target/medium-deployment-manifest.json`。
+
+## 9.8 Medium external-benes：外部控制字与混合乘法映射（2026-12-14）
+
+本轮以 `fc1baa7`（v0.100 medium 16×128）为基线。新配置仅改变操作数分发控制来源、命令内的控制字段和 multiplier 映射提示。每行 128 条 signed INT8×INT8 并行 lane 保留，16-bit 乘积按原逻辑符号扩展到 32 bit，进入原 MAC 寄存器和 7 级 MRN；command/route FIFO 深度仍为 4/2，response 深度仍为 2。buffer、cache 和 TrGT/TrGS 的四 B operand 供数路径沿用 medium。
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateTrapezoidDatapath --scale=medium --distribution=external-benes --dsp=true'
+```
+
+默认输出 **`generated-datapath-medium-external-benes/TrapezoidDatapath.v`**，避免覆盖 `generated-datapath-medium` 的 Crossbar 基线。仍须同时读取同目录 SRAM/dependency 文件；dependency 文件存在不代表其 solver 被实例化。`external-benes` 当前是外部调度 datapath 的 medium 配置，原 Unified 系统生成器不支持此命令格式。
+
+`TrapezoidDatapathConfig.forDistribution` 设置 `useBenesDistribution=true`、`externalBenesControl=true`、`lutMultipliersPerRow=8`。`TrapezoidPERow` 在 elaboration 时选择独立 external 分支：只例化两份 `BenesDistributionFabric`，直接使用当前 FIFO 队首命令的控制字，不例化在线/快速求解器、控制缓存、搜索结果寄存器或求解等待状态。DenseIP 单 A/B 满掩码继续直接供数；TrGT/TrGS 忽略控制字。公开 Beneš 搜索 counter 与 `controlPrepareCycles` 为零；route/MAC/MRN/response counter 保持。
+
+**命令格式及控制位布局。** 仅 external 配置的 `TrIpPayload` 新增 `aControls`、`bControls`，各为 `128 × (2 log2 128 − 1) = 1664 bit`。原配置不生成这两个字段，因此不改变 small/Crossbar/内部求解器配置的命令 ABI。external 的 union command 为 `7 + max(4644 + 2×1664, 3328) = 7979 bit`，分成 2048/2048/2048/1835-bit 四份同步 FIFO；所有片段始终同拍入队/出队，控制字与 fiber 共用 mode/tag/背压生命周期，不额外插入流水。
+
+控制字采用现有 fabric 的**递归布局**，不能直接按物理 stage 编号线性填入。对 N 路子网，从低位依次为 N 个 first-stage select、upper child 的完整控制字、lower child 的完整控制字、N 个 last-stage select。N=2 时只有两个独立输出 select。每个 2×2 开关有两个独立选择位，可以直通、交换或复制；整个网络仍不能实现任意多播。
+
+**外部调度契约。** MFIU 仍在 PL 内完成 mask 交集、压紧及 source-index 展开。控制字必须对应其 A-major、B-major、coordinate 递增的有效 product 顺序，以及参与交集的源值压紧后的物理索引，不能直接把原始 coordinate 当 source index。128 路的展开是 `[index(4:3), index(6:5), index(2:0)]`。外部必须用同一批 masks 和 valid flags 生成、验证 A/B 控制字；valid=false 的 fiber 在软件模型中传 mask=0。
+
+新增 `ExternalBenesSchedule` 是主机/mapper Scala 代码，不是可综合 Component：
+
+```scala
+val cfg = TrapezoidDatapathConfig.forDistribution("medium", true, "external-benes").core
+val schedule = ExternalBenesSchedule.prepare(cfg, aMasks, bMasks)
+// aMasks/bMasks 均为两项 Vector[BigInt]，无效 fiber 对应 0。
+// Some(s): 将 s.a / s.b 与这些 fiber 一起写入 command.trip.aControls / bControls。
+// None: 拆分 A/B fiber 批次，再重新 prepare；不能把 None 替换成 0。
+```
+
+软件采用输出 occurrence 冲突图、连通分量方向回溯和子网递归，保留 repeated-source multicast 的搜索语义；生成成功后会以 fabric 模型独立回放检查。`mfiuMappings` 可供已有外部 mapper 对接，`evaluate` 可检查已有编译器的控制字。默认搜索预算为 1,000,000 节点；耗尽预算会抛出明确异常，表示尚未完成求解，不等同于证明无解。外部可离线重试、更换求解器或拆分为单 A×单 B 部分排列。回放驱动在容量溢出或确实无解时采用单 fiber pair 拆分，保持所有结果坐标。
+
+PL **不重新验证控制字是否选中了期望源**，也不因外部传错控制字自动发起 retry。MFIU 容量溢出等既有 overflow 检查保留，但无法代替控制字校验。外部需在提交前验证路由，并负责把全部拆分任务结果正确累加。这样节省的是在线求解硬件；准备控制字的 CPU 时间、控制字传输及调度开销转移到了硬件周期边界之外，比较端到端性能时必须单独计入。
+
+**DSP/LUT。** lane 0–119 的乘积线标记 `use_dsp="yes"`，lane 120–127 标记 `use_dsp="no"`，没有改变数值位宽、lane 并行度或寄存器边界。16 行的映射目标为 1920 DSP lane + 128 LUT lane。按用户给定 Z19 的 1968 DSP 预算，名义余量为 48；这是综合意图，不是已实测 primitive 用量。此轮不能据此断言整机在该器件上可布局布线或达到原频率；命令 FIFO 每行还增加了 3328×4 bit 的逻辑存储量，必须一起纳入面积评估。
+
+综合时显式选择新目录：
+
+```bash
+TOP_NAME=TrapezoidDatapath SYNTH_PROFILE=medium \
+  RTL_FILE="$PWD/generated-datapath-medium-external-benes/TrapezoidDatapath.v" \
+  OUTPUT_ROOT="$PWD/dc_output_datapath_external_benes" \
+  scripts/scripts_trapezoid/run_dc.sh
+
+FPGA_TOP=TrapezoidDatapath FPGA_SCALE=medium \
+  FPGA_RTL_DIR="$PWD/generated-datapath-medium-external-benes" \
+  FPGA_OUT=target/fpga-medium-external-benes FPGA_PART=<Z19实际器件型号> \
+  FPGA_CLOCK_NS=<原PL周期ns> FPGA_ROUTE=1 \
+  vivado -mode batch -source scripts/synth-unified-fpga.tcl
+```
+
+验证入口：
+
+```bash
+sbt -batch 'testOnly trapezoid.ExternalBenesSpec trapezoid.ExternalBenesMediumSpec trapezoid.PERowCommandFifoSpec trapezoid.PERowStorageEquivalenceSpec'
+sbt -batch 'Test/runMain trapezoid.DatapathReplayCycleSimulation --scale=medium --distribution=external-benes --dsp=true'
+```
+
+外部回放仍为 16×16 矩阵、四模式×六类稀疏度，计时口径沿用 9.7，控制准备在软件端执行。它不是 Z19 上板测试，也不是 128×128 大矩阵吞吐测量。
+
+本轮上述单元验证已通过 **10 项**：4 路含无效 lane 的 625 种映射与 4096 种 fabric 控制穷举对照、128 路 56 组控制/fabric 用例、历史真无解批次和单 fiber 拆分、四模式混发的逐拍 Crossbar 对照、medium 满宽乘法及四坐标归约、带外部控制字的 FIFO 反压/复位，以及原命令存储两项回归。生成的单 PE RTL 已核对乘法提示准确对应 0–119 的 120 个 `yes` 与 120–127 的 8 个 `no`。
+
+**完整顶层实测。** external-benes 的 16×128 真实 Verilator 分层构建及四模式×六类稀疏度 **24 个矩阵回放全部通过**，包括 cache/refill、temporal 累加、本地 SRAM 掩码写入及同步读回。发布 RTL 的 SHA-256 为 `7faf56955f2640b0739f39539d5d0683696c9c2a5c07a67fba99eea9111b149a`；去掉仿真分层注解后，两份 RTL 逐字节相同。层次检查确认 16 PE、32 Beneš fabric、0 Crossbar、0 route solver，且没有路由控制缓存；独立 PE lint 通过。该结构检查不等于 FPGA 资源利用率报告。
+
+| 16×16 回放矩阵 | DenseIP | TrIP | TrGT | TrGS |
+| --- | ---: | ---: | ---: | ---: |
+| HS × HS | 143 | 126 | 120 | 118 |
+| HS × MS | 140 | 126 | 130 | 124 |
+| HS × D | 141 | 130 | 133 | 128 |
+| MS × MS | 177 | 152 | 203 | 170 |
+| MS × D | 178 | 172 | 376 | 289 |
+| D × D | 178 | 161 | 1162 | 816 |
+
+原始 `replayCycles` 和分阶段数据在 `target/datapath-replay-medium-external-benes.csv`，对照 9.7 的 Crossbar 数据。**TrIP 在 MS×MS 有 1 个打包批次无解，64 条命令拆分为 67 条；MS×D 有 40 个打包批次无解，64 条拆为 184 条，PE window 从 16 增至 29，回放总周期从 156 增至 172。** 这是相对于 Crossbar 的可路由性代价，不能通过外部预生成消除；也不能忽略失败批次或伪造成功控制字。此处采用单 A×单 B 的保守拆分，后续外部 mapper 可评估单 B 或其他可路由划分减少子批次。
+
+其余 case 的少量阶段周期变化来自连续运行时绝对 cycle 上的周期性反压/回填相位，不应当解读为 TrGT/TrGS 硬件因切换 Beneš 而加速。新增控制字没有增加 PE 寄存器级，定向无阻塞 IP 仍为含接受拍 12 拍。软件准备控制字的耗时不在本表内，生成成功也没有证明 Z19 上布线可行、频率达标或 DSP primitive 数严格为 1920。
+
+small Crossbar 的 24 项回归与原 `target/datapath-replay-crossbar.csv` 全部字段及文件字节一致，SHA-256 保持 `f73da08114dcaa4e8de41204aeee5a6cca313fc658014f0a44c04feb300e91b3`。完整记录为 `target/external-benes-deployment-manifest.json`、`target/external-benes-hierarchy.json`、`target/external-benes-medium-comparison.json` 和 `target/external-benes-small-comparison.json`。原 medium Crossbar 发布 RTL 也保持 9.7 的哈希，未被新变体覆盖。本轮没有执行 Vivado/DC 实际综合、布局布线或 Z19 上板。
 
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 

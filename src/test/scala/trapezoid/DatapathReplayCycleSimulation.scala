@@ -44,9 +44,8 @@ object DatapathReplayCycleSimulation extends App {
   }
   val distribution = options.getOrElse("distribution", if (scale == "medium") "crossbar" else "benes")
   val dsp = options.getOrElse("dsp", "true")
-  require(Set("benes", "crossbar").contains(distribution))
   require(Set("true", "false").contains(dsp))
-  val config = TrapezoidDatapathConfig(scale, dsp.toBoolean, distribution == "benes")
+  val config = TrapezoidDatapathConfig.forDistribution(scale, dsp.toBoolean, distribution)
   val cfg = config.core
   val cacheCfg = config.clusters.cache
   val dimension = 16
@@ -61,7 +60,8 @@ object DatapathReplayCycleSimulation extends App {
   val compiled = if (scale == "medium") {
     // Compile the identical RTL with each repeated PE as a Verilator block.
     // Flattening sixteen 128-lane crossbars at once exceeds workstation RAM.
-    val directory = Paths.get("simWorkspace", "medium-datapath-rtl").toAbsolutePath
+    val suffix = if (cfg.externalBenesControl) "-external-benes" else ""
+    val directory = Paths.get("simWorkspace", s"medium-datapath-rtl$suffix").toAbsolutePath
     Files.createDirectories(directory)
     val report = SpinalConfig(targetDirectory = directory.toString,
       oneFilePerComponent = false).generateVerilog(new TrapezoidDatapath(config))
@@ -257,8 +257,20 @@ object DatapathReplayCycleSimulation extends App {
         val b = cachedBytes.drop(dimension * dimension).grouped(dimension).map(_.toVector).toVector
 
         case class Task(aRows: Vector[Int], bColumns: Vector[Int], base: Int,
-            gustRow: Int = -1, gustK: Int = 0, columns: Vector[Int] = Vector.empty)
+            gustRow: Int = -1, gustK: Int = 0, columns: Vector[Int] = Vector.empty,
+            controls: Option[ExternalBenesSchedule.Controls] = None)
         val tasks = mutable.ArrayBuffer.empty[Task]
+        def prepare(rows: Vector[Int], columns: Vector[Int], base: Int): Option[ExternalBenesSchedule.Controls] = {
+          def mask(values: Seq[Int]): BigInt = values.zipWithIndex.foldLeft(BigInt(0)) {
+            case (bits, (value, k)) => if (value != 0) bits.setBit(k) else bits
+          }
+          val aMasks = rows.map(row => mask((0 until cfg.fiberWidth)
+            .map(k => if (base + k < dimension) a(row)(base + k) else 0)))
+          val bMasks = columns.map(column => mask((0 until cfg.fiberWidth)
+            .map(k => if (base + k < dimension) b(base + k)(column) else 0)))
+          ExternalBenesSchedule.prepare(cfg, aMasks.padTo(cfg.maxFibers, BigInt(0)),
+            bMasks.padTo(cfg.maxFibers, BigInt(0)))
+        }
         if (mode == TrapezoidDataflow.DenseIp) {
           for (row <- 0 until dimension; column <- 0 until dimension;
                base <- 0 until dimension by cfg.fiberWidth)
@@ -271,8 +283,15 @@ object DatapathReplayCycleSimulation extends App {
               (base until scala.math.min(dimension, base + cfg.fiberWidth))
                 .count(k => a(r)(k) != 0 && b(k)(c) != 0)
             }.sum
-            if (count <= cfg.macLanes) tasks += Task(Vector(row, row + 1), Vector(column, column + 1), base)
-            else pairs.foreach { case (r, c) => tasks += Task(Vector(r), Vector(c), base) }
+            val controls = if (cfg.externalBenesControl && count <= cfg.macLanes)
+              prepare(Vector(row, row + 1), Vector(column, column + 1), base) else None
+            if (count <= cfg.macLanes && (!cfg.externalBenesControl || controls.isDefined))
+              tasks += Task(Vector(row, row + 1), Vector(column, column + 1), base, controls = controls)
+            else pairs.foreach { case (r, c) =>
+              val single = if (cfg.externalBenesControl) prepare(Vector(r), Vector(c), base) else None
+              require(!cfg.externalBenesControl || single.isDefined, "single-fiber fallback must route")
+              tasks += Task(Vector(r), Vector(c), base, controls = single)
+            }
           }
         } else {
           for (row <- 0 until dimension; k <- 0 until dimension if a(row)(k) != 0) {
@@ -290,6 +309,11 @@ object DatapathReplayCycleSimulation extends App {
           command.mode #= mode
           command.responseTag #= tag
           command.endOfTile #= last
+          if (cfg.externalBenesControl) {
+            // DenseIp full masks bypass the fabric, Gustavson ignores controls.
+            command.trip.aControls #= task.controls.map(_.a).getOrElse(BigInt(0))
+            command.trip.bControls #= task.controls.map(_.b).getOrElse(BigInt(0))
+          }
           if (mode == TrapezoidDataflow.DenseIp || mode == TrapezoidDataflow.TrIp) {
             for ((matrixRow, index) <- task.aRows.zipWithIndex) {
               val values = (task.base until task.base + cfg.fiberWidth)
@@ -486,7 +510,8 @@ object DatapathReplayCycleSimulation extends App {
     assert(pending.isEmpty && held.forall(_.isEmpty))
   }
   val path = Paths.get(options.getOrElse("measurements",
-    if (scale == "medium") "target/datapath-replay-medium.csv" else "target/datapath-replay.csv"))
+    if (cfg.externalBenesControl) "target/datapath-replay-medium-external-benes.csv"
+    else if (scale == "medium") "target/datapath-replay-medium.csv" else "target/datapath-replay.csv"))
     .toAbsolutePath.normalize()
   Files.createDirectories(path.getParent)
   val header = "category,mode,distribution,dspHint,commandCount,cacheCycles,pePhaseCycles,peWindowCycles,temporalCycles,bufferCycles,replayCycles,refillTransfers"

@@ -5,11 +5,13 @@ import spinal.core._
 import spinal.core.sim._
 
 class MediumDatapathSpec extends AnyFunSuite {
+  protected def simulationCore: TrapezoidConfig =
+    TrapezoidDatapathConfig("medium", true, false).core
   test("sliced medium command FIFO retains small FIFO handshake latency and mode-selected payloads") {
     import spinal.lib._
     import scala.collection.mutable
     import scala.util.Random
-    val cfg = TrapezoidDatapathConfig("medium", true, false).core
+    val cfg = simulationCore
     class ComparedFifo extends Component {
       val io = new Bundle {
         val push = slave(Stream(PERowCommand(cfg)))
@@ -107,7 +109,7 @@ class MediumDatapathSpec extends AnyFunSuite {
   }
 
   test("medium PE computes all 128 MACs with original compact FIFO timing and backpressure") {
-    val cfg = TrapezoidDatapathConfig("medium", true, false).core.copy(peRows = 1)
+    val cfg = simulationCore.copy(peRows = 1)
     SimConfig.withVerilator.addSimulatorFlag("-CFLAGS -std=c++14")
       .addSimulatorFlag("-LDFLAGS -std=c++14")
       .compile(new TrapezoidPERow(cfg)).doSim { dut =>
@@ -131,6 +133,14 @@ class MediumDatapathSpec extends AnyFunSuite {
         zeroCommand()
         dut.io.command.payload.mode #= TrapezoidDataflow.DenseIp
         dut.clockDomain.waitSampling(10)
+        def supplyControls(aMasks: Vector[BigInt], bMasks: Vector[BigInt]): Unit = {
+          if (cfg.externalBenesControl) {
+            val controls = ExternalBenesSchedule.prepare(cfg, aMasks, bMasks).getOrElse(
+              fail("directed PE command must be routable"))
+            dut.io.command.payload.trip.aControls #= controls.a
+            dut.io.command.payload.trip.bControls #= controls.b
+          }
+        }
         def run(mode: TrapezoidDataflow.E, full: Boolean, expected: BigInt, tag: Int,
             varied: Boolean = false): Unit = {
           zeroCommand()
@@ -152,6 +162,7 @@ class MediumDatapathSpec extends AnyFunSuite {
             dut.io.command.payload.trip.b(0).values(offset) #=
               (if (varied) (coordinate * 31 + 11) % 256 - 128 else -128)
           }
+          supplyControls(Vector(mask, BigInt(0)), Vector(mask, BigInt(0)))
           dut.io.command.valid #= true
           sleep(1)
           var waited = 0
@@ -224,6 +235,8 @@ class MediumDatapathSpec extends AnyFunSuite {
           aCoordinates(fiber).zipWithIndex.foreach { case (k, index) => a.values(index) #= aValue(fiber, k) }
           bCoordinates(fiber).zipWithIndex.foreach { case (k, index) => b.values(index) #= bValue(fiber, k) }
         }
+        supplyControls(aCoordinates.map(_.foldLeft(BigInt(0))((bits, k) => bits.setBit(k))),
+          bCoordinates.map(_.foldLeft(BigInt(0))((bits, k) => bits.setBit(k))))
         dut.io.command.valid #= true
         sleep(1)
         assert(dut.io.command.ready.toBoolean)

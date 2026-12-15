@@ -98,8 +98,10 @@ class MediumDatapathSpec extends AnyFunSuite {
     val medium = TrapezoidDatapathConfig("medium", true, false)
     assert(medium.core.peRows == 16 && medium.core.macLanes == 128)
     assert(medium.core.fiberWidth == 128 && !medium.core.useWidePePipeline)
+    assert(!medium.core.programmableMrn && small.core.programmableMrn)
     assert(medium.core.copy(peRows = 4, macLanes = 16, fiberWidth = 8,
-      useWidePePipeline = small.core.useWidePePipeline) == small.core)
+      useWidePePipeline = small.core.useWidePePipeline,
+      programmableMrn = small.core.programmableMrn) == small.core)
     assert(medium.clusters == small.clusters)
     assert(medium.core.mrnReductionLevels == 7)
     assert(medium.core.localLineWidth == 128)

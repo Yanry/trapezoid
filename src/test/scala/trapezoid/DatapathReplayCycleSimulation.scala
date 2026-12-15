@@ -17,7 +17,7 @@ object DatapathReplayCycleSimulation extends App {
     require(parts.length == 2, s"expected --name=value: $argument")
     parts(0) -> parts(1)
   }.toMap
-  require(options.keySet.subsetOf(Set("scale", "distribution", "dsp", "measurements")))
+  require(options.keySet.subsetOf(Set("scale", "distribution", "dsp", "measurements", "programmable-mrn")))
   val scale = options.getOrElse("scale", "small")
   require(Set("small", "medium").contains(scale), "replay supports small or medium")
   // Fedora installs the executable outside VERILATOR_ROOT. Hierarchical
@@ -45,7 +45,10 @@ object DatapathReplayCycleSimulation extends App {
   val distribution = options.getOrElse("distribution", if (scale == "medium") "crossbar" else "benes")
   val dsp = options.getOrElse("dsp", "true")
   require(Set("true", "false").contains(dsp))
-  val config = TrapezoidDatapathConfig.forDistribution(scale, dsp.toBoolean, distribution)
+  val base = TrapezoidDatapathConfig.forDistribution(scale, dsp.toBoolean, distribution)
+  val programmableMrn = options.getOrElse("programmable-mrn", base.core.programmableMrn.toString)
+  require(Set("true", "false").contains(programmableMrn))
+  val config = base.copy(core = base.core.copy(programmableMrn = programmableMrn.toBoolean))
   val cfg = config.core
   val cacheCfg = config.clusters.cache
   val dimension = 16

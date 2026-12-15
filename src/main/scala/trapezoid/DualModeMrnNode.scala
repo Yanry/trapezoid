@@ -61,11 +61,12 @@ case class SpatialMrnControlWrite(cfg: TrapezoidConfig) extends Bundle {
   val temporalOwner = UInt(log2Up(cfg.localBanks + 1) bits)
 }
 
-/** Per-level view of the mapper-programmable MRN control store.
+/** Per-level MRN policy: optional mapper-programmable store or static defaults.
   *
   * Every physical node owns one word per profile. The words are distributed
   * registers because all nodes consume their settings in parallel; a single
-  * serial programming port updates one addressed word at a time.
+  * serial programming port updates one addressed word at a time. With
+  * programmableMrn=false only the default combinational policy is elaborated.
   */
 class SpatialMrnControlMemory(
     cfg: TrapezoidConfig,
@@ -75,9 +76,6 @@ class SpatialMrnControlMemory(
     temporalPortPositions: Map[Int, Int]
 ) extends Component {
   private val levelBase = cfg.macLanes - (cfg.macLanes >> level)
-  private val profileCount = 2
-  private val wordCount = profileCount * nodeCount
-  private val addressWidth = scala.math.max(1, log2Up(wordCount))
   private val countWidth = log2Up(cfg.macLanes + 1)
 
   val io = new Bundle {
@@ -86,30 +84,37 @@ class SpatialMrnControlMemory(
     val nodeConfigs = out Vec(SpatialMrnNodeConfig(cfg), nodeCount)
   }
 
-  private val configWidth = SpatialMrnNodeConfig(cfg).getBitsWidth
-  val controlWords = Vec((0 until wordCount).map(_ =>
-    Reg(Bits(configWidth bits))))
-  val programmedValid = Vec((0 until wordCount).map(_ => RegInit(False)))
-  val programAddress = UInt(addressWidth bits)
-  programAddress := (io.program.payload.profile.asBits.asUInt *
-    U(nodeCount, addressWidth bits) + io.program.payload.node).resized
-  when(io.program.valid && io.program.payload.level === U(level,
-      io.program.payload.level.getWidth bits) &&
-      io.program.payload.node < U(nodeCount, io.program.payload.node.getWidth bits)) {
-    val writeWord = SpatialMrnNodeConfig(cfg)
-    writeWord.programmed := True
-    writeWord.mode := io.program.payload.mode
-    writeWord.reduceOnEqual := io.program.payload.reduceOnEqual
-    writeWord.checkOrdered := io.program.payload.checkOrdered
-    writeWord.subtreeBase := io.program.payload.subtreeBase
-    writeWord.subtreeLength := io.program.payload.subtreeLength
-    writeWord.routeMode := io.program.payload.routeMode
-    writeWord.routeShift := io.program.payload.routeShift
-    writeWord.temporalEnable := io.program.payload.temporalEnable
-    writeWord.temporalOwner := io.program.payload.temporalOwner
-    controlWords(programAddress) := writeWord.asBits
-    programmedValid(programAddress) := True
-  }
+  // This is an elaboration-time choice: the static build creates no storage,
+  // write decoder, profile read mux or programmed/default selection logic.
+  val programmable = if (cfg.programmableMrn) new Area {
+    private val profileCount = 2
+    private val wordCount = profileCount * nodeCount
+    private val addressWidth = scala.math.max(1, log2Up(wordCount))
+    private val configWidth = SpatialMrnNodeConfig(cfg).getBitsWidth
+    val controlWords = Vec((0 until wordCount).map(_ =>
+      Reg(Bits(configWidth bits))))
+    val programmedValid = Vec((0 until wordCount).map(_ => RegInit(False)))
+    val programAddress = UInt(addressWidth bits)
+    programAddress := (io.program.payload.profile.asBits.asUInt *
+      U(nodeCount, addressWidth bits) + io.program.payload.node).resized
+    when(io.program.valid && io.program.payload.level === U(level,
+        io.program.payload.level.getWidth bits) &&
+        io.program.payload.node < U(nodeCount, io.program.payload.node.getWidth bits)) {
+      val writeWord = SpatialMrnNodeConfig(cfg)
+      writeWord.programmed := True
+      writeWord.mode := io.program.payload.mode
+      writeWord.reduceOnEqual := io.program.payload.reduceOnEqual
+      writeWord.checkOrdered := io.program.payload.checkOrdered
+      writeWord.subtreeBase := io.program.payload.subtreeBase
+      writeWord.subtreeLength := io.program.payload.subtreeLength
+      writeWord.routeMode := io.program.payload.routeMode
+      writeWord.routeShift := io.program.payload.routeShift
+      writeWord.temporalEnable := io.program.payload.temporalEnable
+      writeWord.temporalOwner := io.program.payload.temporalOwner
+      controlWords(programAddress) := writeWord.asBits
+      programmedValid(programAddress) := True
+    }
+  } else null
 
   for (node <- 0 until nodeCount) {
     val globalNodeId = levelBase + node
@@ -136,14 +141,19 @@ class SpatialMrnControlMemory(
           defaultConfig.temporalOwner.getWidth bits)
     }
 
-    val storedBits = Mux(orderedProfile,
-      controlWords(nodeCount + node), controlWords(node))
-    val storedConfig = SpatialMrnNodeConfig(cfg)
-    storedConfig.assignFromBits(storedBits)
-    val storedValid = Mux(orderedProfile,
-      programmedValid(nodeCount + node), programmedValid(node))
     val config = io.nodeConfigs(node)
-    config := Mux(storedValid, storedConfig, defaultConfig)
+    if (cfg.programmableMrn) {
+      val storedBits = Mux(orderedProfile,
+        programmable.controlWords(nodeCount + node), programmable.controlWords(node))
+      val storedConfig = SpatialMrnNodeConfig(cfg)
+      storedConfig.assignFromBits(storedBits)
+      val storedValid = Mux(orderedProfile,
+        programmable.programmedValid(nodeCount + node), programmable.programmedValid(node))
+      config := Mux(storedValid, storedConfig, defaultConfig)
+    } else {
+      // Keep the programming port ABI; writes have no effect in this build.
+      config := defaultConfig
+    }
     config.mode.setName(s"mrnNode${globalNodeId}Mode")
     config.reduceOnEqual.setName(s"mrnNode${globalNodeId}ReduceOnEqual")
     config.checkOrdered.setName(s"mrnNode${globalNodeId}CheckOrdered")

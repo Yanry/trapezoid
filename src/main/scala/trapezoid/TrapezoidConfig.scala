@@ -28,7 +28,9 @@ case class TrapezoidConfig(
     // Wide paper commands may use register elasticity; medium retains small FIFOs.
     useWidePePipeline: Boolean = true,
     externalBenesControl: Boolean = false,
-    lutMultipliersPerRow: Int = 0
+    lutMultipliersPerRow: Int = 0,
+    // Deployment may retain only the built-in per-dataflow MRN policies.
+    programmableMrn: Boolean = true
 ) {
   require(dataWidth > 0)
   require(fiberWidth >= 2)

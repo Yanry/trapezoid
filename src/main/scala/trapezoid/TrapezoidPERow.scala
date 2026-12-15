@@ -84,7 +84,7 @@ case class BenesPerformanceCounters() extends Bundle {
 case class TrapezoidPERowIo(cfg: TrapezoidConfig) extends Bundle {
   val command = slave(Stream(PERowCommand(cfg)))
   val response = master(Stream(PERowResponse(cfg)))
-  /** Mapper/compiler programming port for the per-level MRN control store. */
+  /** Mapper/compiler programming port; writes ignored when programmableMrn=false. */
   val mrnProgram = slave(Flow(SpatialMrnControlWrite(cfg)))
   val temporalMrnInputs = Vec(slave(Stream(DualModeMrnRequest(cfg))),
     cfg.localBanks)

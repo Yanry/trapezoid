@@ -31,7 +31,7 @@ object TrapezoidDatapathConfig {
     if (scale == "medium") {
       val small = UnifiedEndToEndRtlConfig("small", preferDspMultipliers, useBenesDistribution)
       TrapezoidDatapathConfig(small.core.copy(peRows = 16, macLanes = 128,
-        fiberWidth = 128, useWidePePipeline = false), small.clusters)
+        fiberWidth = 128, useWidePePipeline = false, programmableMrn = false), small.clusters)
     } else {
       val system = UnifiedEndToEndRtlConfig(scale, preferDspMultipliers, useBenesDistribution)
       TrapezoidDatapathConfig(system.core, system.clusters)
@@ -45,6 +45,7 @@ class TrapezoidDatapath(config: TrapezoidDatapathConfig) extends Component {
   val io = new Bundle {
     val commands = Vec(slave(Stream(PERowCommand(cfg))), cfg.peRows)
     val responses = Vec(master(Stream(PERowResponse(cfg))), cfg.peRows)
+    // Keep the deployment ABI even when medium uses static MRN policies.
     val mrnProgram = Vec(slave(Flow(SpatialMrnControlWrite(cfg))), cfg.peRows)
     val temporalMrnInputs = Vec(Vec(slave(Stream(DualModeMrnRequest(cfg))),
       cfg.localBanks), cfg.peRows)

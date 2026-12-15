@@ -109,6 +109,13 @@ this profile instantiates no online solver or route-control cache. See section
 9.8 of `TRAPEZOID_IMPLEMENTATION.md`. DSP attributes require implementation
 reports to confirm physical utilization; generation is not a device fit test.
 
+Medium datapath profiles now default to `programmableMrn=false`: the MRN uses
+its built-in per-mode policies and ignores programming writes while retaining
+the port ABI, temporal node placement and pipeline stages. Small/other profiles
+still default to programmable MRNs. To generate a separate programmable medium
+reference, add `--programmable-mrn=true --output=target/medium-programmable`.
+Section 9.9 documents the restricted deployment contract and cycle comparison.
+
 Small:
 
 ```bash

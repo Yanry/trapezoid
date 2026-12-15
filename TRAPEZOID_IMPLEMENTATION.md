@@ -10,6 +10,8 @@
 
 **2026-12-14 新增 medium external-benes 变体。** 保留 PL 内 MFIU、A/B Beneš 交换网络，将控制字生成移到外部；每行 120 条乘法 lane 提示 DSP、8 条强制 LUT。该变体独立生成，原 medium Crossbar 默认值和发布目录保留。接口与验证边界见 9.8。
 
+**2026-12-15 medium 默认采用静态 MRN 配置。** 新增 `programmableMrn` 编译期开关；medium 默认为 false，直接使用内置 IP/OrderedMerge policy，移除动态 control store。保留原流水和 temporal 节点复用；编程端口维持接口但写入无效。需要动态配置时显式加 `--programmable-mrn=true`。small/其他配置默认仍为 true，详见 9.9；9.7/9.8 的测量及哈希是此前动态版本的历史记录。
+
 2026-12-02 当前工作以 `d28a8bf`（v0.92）为基线，位于 `optimize/v0.92-area` 分支；原 v0.94 保留在 `main`，未改写历史。每行恢复 A/B 两个并行 Beneš 求解器，保留 v0.94 单个求解器内部的常量布局、固定切片和四路简化，没有恢复共享求解器的串行等待。以下历史测试表仍注明各自测量日期；本轮保持周期的面积优化、验证边界和 FPGA 综合入口见 9.2。
 
 ## 1. 实现范围和术语
@@ -1229,6 +1231,60 @@ sbt -batch 'Test/runMain trapezoid.DatapathReplayCycleSimulation --scale=medium 
 其余 case 的少量阶段周期变化来自连续运行时绝对 cycle 上的周期性反压/回填相位，不应当解读为 TrGT/TrGS 硬件因切换 Beneš 而加速。新增控制字没有增加 PE 寄存器级，定向无阻塞 IP 仍为含接受拍 12 拍。软件准备控制字的耗时不在本表内，生成成功也没有证明 Z19 上布线可行、频率达标或 DSP primitive 数严格为 1920。
 
 small Crossbar 的 24 项回归与原 `target/datapath-replay-crossbar.csv` 全部字段及文件字节一致，SHA-256 保持 `f73da08114dcaa4e8de41204aeee5a6cca313fc658014f0a44c04feb300e91b3`。完整记录为 `target/external-benes-deployment-manifest.json`、`target/external-benes-hierarchy.json`、`target/external-benes-medium-comparison.json` 和 `target/external-benes-small-comparison.json`。原 medium Crossbar 发布 RTL 也保持 9.7 的哈希，未被新变体覆盖。本轮没有执行 Vivado/DC 实际综合、布局布线或 Z19 上板。
+
+## 9.9 静态 MRN control policy：保持周期的资源优化（2026-12-15）
+
+本轮基线为 `40efad2`（v0.101 medium Beneš）。新增 `TrapezoidConfig.programmableMrn: Boolean = true`，medium datapath sizing 将其设为 false，Crossbar、内部 Beneš、external-benes 三种 medium 分发配置均适用。small、paper、原 Unified 配置保留 true。编译期布尔值不增加任何运行时 mux 或 CSR 状态。
+
+`SpatialMrnControlMemory` 保留同一个接口和默认配置生成逻辑，仅在 true 分支中构造两套 profile 的 `controlWords`、`programmedValid`、写地址/写使能及 stored/default/profile 选择。false 分支直接将 `defaultConfig` 接到节点输出，因此没有控制存储寄存器或写译码；类名和组合 policy 层次仍可保留在 RTL，不能只看层次名称判断存储是否移除。
+
+| 节点配置 | 静态版本 |
+| --- | --- |
+| programmed | false |
+| mode / checkOrdered | IP profile 为 IpReduce/false；OrderedMerge profile 为 OrderedMerge/true |
+| reduceOnEqual | true |
+| subtreeBase / subtreeLength | 编译期 `node × subtreeCapacity` / `subtreeCapacity` |
+| routeMode / routeShift | 0 / 0，保留原自然压缩距离 |
+| temporalEnable / temporalOwner | 复用原默认静态端口映射；没有移动节点或新增算术单元 |
+
+四种 dataflow 仍按命令选择对应 profile；输入中相同坐标的边界比较、OrderedMerge 顺序检查、数据动态压紧、head/tail metadata 和节点间路由仍然存在。关闭控制存储不会删除这些必要的数据相关逻辑。medium 仍为 127 个空间算术节点、7 级 elastic 流水；每行四个 temporal 端口继续复用原节点，竞争和背压优先级不变。此轮不改变 command/route/response FIFO、Beneš 控制字、MAC 位宽或 120 DSP + 8 LUT 的映射提示。
+
+**接口契约。** `TrapezoidDatapath.io.mrnProgram` 和 PE/树的 programming port 保持原位宽与方向，静态版本忽略全部写入，不新增握手或错误响应。原 AXI 适配器可继续保留对应地址槽，但软件不能用该版本改变 reduceOnEqual、subtree/route 或 temporal ownership。这里是在“未使用节点编程”的部署契约下等价，不是与动态版本任意编程序列的全功能等价。外部 FPGA A53 源码不在本仓库，本轮没有声称重新核验其 main.c；默认配置假设由用户给定的软件使用方式支持。
+
+**生成与对照。** 现有 medium 命令默认生成静态版本，输出路径不变：
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateTrapezoidDatapath --scale=medium --distribution=external-benes --dsp=true'
+# 等价显式配置
+sbt -batch 'Compile/runMain trapezoid.GenerateTrapezoidDatapath --scale=medium --distribution=external-benes --dsp=true --programmable-mrn=false'
+# 恢复可编程功能并另存，供同约束综合比较
+sbt -batch 'Compile/runMain trapezoid.GenerateTrapezoidDatapath --scale=medium --distribution=external-benes --dsp=true --programmable-mrn=true --output=target/medium-external-benes-programmable'
+```
+
+原 v0.101 动态 external-benes 发布顶层、依赖文件和回放 CSV 在本轮生成前备份至 `target/static-mrn-before/`。当前发布目录仍为 `generated-datapath-medium-external-benes`；无需改变 DC/Vivado 的 RTL 路径或外部接口连接。生成器打印 static/programmable policy，避免只根据文件夹名判断是否包含动态配置。
+
+本轮重新生成的是 external-benes 发布目录；其他已有 RTL 目录仍是各自的历史快照，需重新运行生成器才会应用 medium 的新默认值。
+
+验证入口：
+
+```bash
+sbt -batch 'testOnly trapezoid.StaticMrnEquivalenceSpec trapezoid.DualModeRadixKMrnSpec trapezoid.ExternalBenesMediumSpec'
+sbt -batch 'Test/runMain trapezoid.DatapathReplayCycleSimulation --scale=medium --distribution=external-benes --dsp=true --measurements=target/static-mrn-medium-external-benes.csv'
+```
+
+`StaticMrnEquivalenceSpec` 将静态版本与动态版本的未编程默认状态连接到相同输入，逐拍比较 input ready、output valid、有效输出 payload，以及四个 temporal 端口的 ready/valid/有效 payload。16/128 lane 两种宽度覆盖四模式切换、空间/temporal 竞争、空项、顺序错误、全 INT32 数值、输出阻塞和中途复位；还持续向静态版本输入任意 programming write，确认写入被忽略。原 `DualModeRadixKMrnSpec` 保留动态节点编程可改变行为的测试，防止可编程分支被意外移除。medium PE 定向测试继续检查含接受拍 12 拍 IP 延迟、满宽 INT8 和四坐标输出。
+
+用户提供的 44,860 LUT 是层次归属的排查范围，不能当作节省承诺。此轮需确认生成 RTL 不再有控制存储、逐拍/矩阵回归周期不变；实际 LUT/FF 净减少量及 WNS/Fmax 仍需相同器件、约束、工具版本下重新综合和布线。
+
+本轮上述 **7 项单元测试全部通过**。逐拍对照在 16 lane 接收 404 条空间命令，四模式分别为 99/113/89/103；128 lane 接收 417 条，分别为 98/111/117/91。四个 temporal 端口在 128-lane 对照中分别完成 245/274/281/275 次响应，所有 ready/valid 和有效 payload 相同。复位会按原行为丢弃当时在途任务，因此接收与退休总数不要求跨复位相等。原动态编程行为、静态 medium 满宽计算和 12 拍 IP 延迟均通过。
+
+**生成 RTL 的结构核对。** 静态 external-benes 顶层已重新生成，其顶层端口声明与 v0.101 备份逐项相同。7 个 `SpatialMrnControlMemory` 模块只剩组合常量/模式译码，没有可综合的 `reg`、时钟过程、`controlWords`、`programmedValid` 或 `programAddress`；`ifndef SYNTHESIS` 内的 enum 调试字符串不计作硬件存储。旧版每行 254 个 34-bit 控制字及 254 个 valid 位，共 8890 个声明存储 bit，本轮为 0；这些是 RTL 声明位数，不是综合后 FF 净收益。16 PE、32 Beneš fabric、0 online solver，以及每行 lane 0–119 DSP/120–127 LUT 提示保持。发布顶层 SHA-256 为 `50232c08772971726883ba3f04e612c221750eb9da533c36b0308d7fcebbb867`，独立 PE Verilator lint 通过；结构报告为 `target/static-mrn-structure.json`。
+
+**完整顶层周期验证。** 静态 external-benes 的 16×128 真实 Verilator 分层构建完成，仿真副本去掉 `hier_block` 注解后与发布 RTL 逐字节相同。medium 四模式×六类稀疏度的 24 项矩阵回放全部通过，全部 12 个 CSV 字段与备份的动态版本逐项一致，CSV 逐字节相同，周期增加项为 **0**。数据为 `target/static-mrn-medium-external-benes.csv`，SHA-256 保持 `8c917495fc585b6673673a9b09d9e8662bcf1a053661fd7e3cd2b12bbbbd0c91`，各 case 的总周期及阶段周期沿用 9.8 的表格（包括原 MS×D TrIP 拆分代价，没有改变 mapper 或路由策略）。
+
+small Crossbar 的 24 项回归也与原 `target/datapath-replay-crossbar.csv` 全部 12 列及文件字节一致，周期增加项为 **0**，SHA-256 保持 `f73da08114dcaa4e8de41204aeee5a6cca313fc658014f0a44c04feb300e91b3`。small 本身继续保留动态 MRN 功能，本轮检查公共代码改动未引入回归。两组对照记录为 `target/static-mrn-cycle-comparison.json`；本轮源码、RTL 哈希及验证边界为 `target/static-mrn-deployment-manifest.json`。
+
+本轮没有运行实际 DC/Vivado 综合、布局布线或 Z19 上板，因此只能确认控制存储已从 RTL 中移除且上述仿真周期不变。不能宣称实际节省了 44,860 LUT，也不能从流水级不变推断 WNS/Fmax 一定保持。
 
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 

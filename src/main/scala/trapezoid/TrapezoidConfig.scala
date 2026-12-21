@@ -30,9 +30,11 @@ case class TrapezoidConfig(
     externalBenesControl: Boolean = false,
     lutMultipliersPerRow: Int = 0,
     // Deployment may retain only the built-in per-dataflow MRN policies.
-    programmableMrn: Boolean = true
+    programmableMrn: Boolean = true,
+    localRamStyle: String = "auto"
 ) {
   require(dataWidth > 0)
+  require(Set("auto", "block", "distributed", "registers", "ultra").contains(localRamStyle))
   require(fiberWidth >= 2)
   require(maxFibers >= 1 && maxFibers <= 4,
     "TrIP limits both A rows and B columns to four fibers")

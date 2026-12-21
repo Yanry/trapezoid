@@ -1698,7 +1698,7 @@ class UnifiedEndToEndSystem(
     s"$hardwareProfile needs at least $requiredCacheClients cache clients")
 
   val sharedTile = if (useSharedArray) new ModeSharedTileController(
-    matrixCfg.tile, gustCfg.tile, wideTrGsOutput = false) else null
+    matrixCfg.tile, gustCfg.tile, wideTrGsOutput = false, peFactory = peFactory) else null
   val ip = if (includeIp) new TrIpCachedMatrixController(
     matrixCfg, cacheCfg, ipReaderLanes, peFactory,
     externalTileController = useSharedArray) else null

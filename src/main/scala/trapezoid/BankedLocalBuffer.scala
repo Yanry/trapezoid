@@ -20,7 +20,7 @@ class BankedLocalBuffer(cfg: TrapezoidConfig) extends Component {
 
   for (bank <- 0 until cfg.localBanks) {
     val memory = new TrapezoidMaskedSyncSram(
-      cfg.localLineWidth, cfg.localDepthPerBank)
+      cfg.localLineWidth, cfg.localDepthPerBank, cfg.localRamStyle)
     memory.io.write_enable := io.bus.writes(bank).valid
     memory.io.write_address := io.bus.writes(bank).payload.address
     memory.io.write_data := io.bus.writes(bank).payload.data

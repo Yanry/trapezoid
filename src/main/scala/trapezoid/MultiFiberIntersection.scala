@@ -105,7 +105,11 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
         shiftedRight = Vector.tabulate(capacity) { index =>
           val shifted = if (index >= distance) previous(index - distance)
             else zeroEntry
-          Mux(leftStoredCount(stage), shifted, previous(index))
+          // Materialize each combinational stage. Otherwise Spinal 1.7 walks
+          // the shared nested expression DAG repeatedly at four-fiber width.
+          val selected = Bits(entryWidth bits)
+          selected := Mux(leftStoredCount(stage), shifted, previous(index))
+          selected
         }
         distance *= 2
         stage += 1
@@ -114,9 +118,11 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
       val entries = Vector.tabulate(capacity) { index =>
         val leftEntry = if (index < left.entries.length) left.entries(index)
           else zeroEntry
-        Mux(leftFillsOutput ||
+        val selected = Bits(entryWidth bits)
+        selected := Mux(leftFillsOutput ||
           U(index, storedCountWidth bits) < leftStoredCount,
           leftEntry, shiftedRight(index))
+        selected
       }
       val count = UInt(cfg.matchCountWidth bits)
       count := (left.count + right.count).resize(cfg.matchCountWidth)

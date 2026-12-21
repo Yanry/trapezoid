@@ -26,7 +26,8 @@ module TrapezoidMaskedSyncSram #(
   parameter integer WIDTH = 32,
   parameter integer DEPTH = 256,
   parameter integer ADDR_WIDTH = 8,
-  parameter integer MASK_WIDTH = WIDTH / 8
+  parameter integer MASK_WIDTH = WIDTH / 8,
+  parameter RAM_STYLE = "auto"
 ) (
   input  wire                  clk,
   input  wire                  write_enable,
@@ -37,7 +38,7 @@ module TrapezoidMaskedSyncSram #(
   input  wire [ADDR_WIDTH-1:0] read_address,
   output reg  [WIDTH-1:0]      read_data
 );
-  reg [WIDTH-1:0] memory [0:DEPTH-1];
+  (* ram_style = RAM_STYLE *) reg [WIDTH-1:0] memory [0:DEPTH-1];
   integer byte_index;
 
   always @(posedge clk) begin

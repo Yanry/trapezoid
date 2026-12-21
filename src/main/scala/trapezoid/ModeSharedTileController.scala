@@ -17,7 +17,9 @@ object ModeSharedPeClient extends SpinalEnum {
 class ModeSharedTileController(
     tripCfg: TrIpTileConfig,
     gustavsonCfg: GustavsonTileConfig,
-    wideTrGsOutput: Boolean = false
+    wideTrGsOutput: Boolean = false,
+    peFactory: TrapezoidConfig => TrapezoidPERowComponent =
+      core => new TrapezoidPERow(core)
 ) extends Component {
   private val cfg = tripCfg.core
   private val peInFlightWidth = log2Up(cfg.pePipelineStages + 2)
@@ -82,7 +84,7 @@ class ModeSharedTileController(
     new TrGsSpatialEngine(gustavsonCfg, wideOutput = wideTrGsOutput,
       externalPe = true,
       externalAccumulatorStorage = true))
-  val peRows = Array.fill(cfg.peRows)(new TrapezoidPERow(cfg))
+  val peRows = Array.fill(cfg.peRows)(peFactory(cfg))
   val trgtOwned = Vec((0 until cfg.peRows).map(_ => RegInit(False)))
   val trgsOwned = Vec((0 until cfg.peRows).map(_ => RegInit(False)))
   val peInFlight = Vec((0 until cfg.peRows).map(_ =>

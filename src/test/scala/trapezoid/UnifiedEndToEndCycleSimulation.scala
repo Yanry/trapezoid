@@ -27,14 +27,17 @@ object EndToEndCycleSimulation extends App {
       case "scale" => System.setProperty("trapezoid.bench.scale", parts(1))
       case "dsp" => System.setProperty("trapezoid.bench.dsp", parts(1))
       case "distribution" => System.setProperty("trapezoid.bench.distribution", parts(1))
+      case "outstanding" => System.setProperty("trapezoid.bench.outstanding", parts(1))
       case "measurements" => System.setProperty("trapezoid.bench.measurements", parts(1))
       case other => throw new IllegalArgumentException(s"unknown benchmark option $other")
     }
   }
   private val benchmarkScale = sys.props.getOrElse("trapezoid.bench.scale", "small")
+  private val mediumScale = benchmarkScale == "medium"
+  private val mediumSmoke = benchmarkScale == "medium-smoke"
   private val paperScale = benchmarkScale == "paper"
   private val scaledPaperWorkload = benchmarkScale == "scaled-paper"
-  require(Set("small", "scaled-paper", "paper").contains(benchmarkScale),
+  require(Set("small", "medium", "medium-smoke", "scaled-paper", "paper").contains(benchmarkScale),
     s"unknown benchmark scale $benchmarkScale")
   private val modeFilter = sys.props.get("trapezoid.bench.mode")
   private val sampleFilter = sys.props.get("trapezoid.bench.sample").map(_.toInt)
@@ -51,16 +54,23 @@ object EndToEndCycleSimulation extends App {
     case None => throw new IllegalArgumentException(
       s"$benchmarkScale RTL requires --mode=<DenseIp|TrIp|TrGt|TrGs>")
   }
-  private val dimension = if (paperScale || scaledPaperWorkload) 128 else 16
+  private val dimension = if (paperScale || scaledPaperWorkload || mediumScale) 128 else 16
   private val samplesPerCategory = sys.props.get("trapezoid.bench.samples")
-    .map(_.toInt).getOrElse(if (scaledPaperWorkload) 1 else 3)
+    .map(_.toInt).getOrElse(if (scaledPaperWorkload || mediumScale || mediumSmoke) 1 else 3)
   require(samplesPerCategory >= 1)
   private val readLatencyCycles =
     sys.props.get("trapezoid.bench.readLatency").map(_.toInt).getOrElse(12)
   private val writeLatencyCycles =
     sys.props.get("trapezoid.bench.writeLatency").map(_.toInt).getOrElse(6)
 
-  private val baseCfg = if (paperScale) TrapezoidConfig.paper
+  private val outstanding = sys.props.get("trapezoid.bench.outstanding").map(_.toInt)
+  require(mediumScale || mediumSmoke || outstanding.isEmpty, "--outstanding is for Unified medium only")
+  private val mediumSystem = if (mediumScale || mediumSmoke)
+    Some(UnifiedEndToEndRtlConfig("medium", preferDspMultipliers = true,
+      useBenesDistribution = true, outstanding = outstanding)) else None
+  private val baseCfg = if (mediumScale) mediumSystem.get.core
+    else if (mediumSmoke) mediumSystem.get.core.copy(peRows = 1, macLanes = 16, fiberWidth = 8)
+    else if (paperScale) TrapezoidConfig.paper
     else if (scaledPaperWorkload) TrapezoidConfig.paper.copy(peRows = 1)
     else TrapezoidConfig(
       dataWidth = 8,
@@ -77,10 +87,10 @@ object EndToEndCycleSimulation extends App {
       localDepthPerBank = 32,
       responseFifoDepth = 2
     )
-  private val distribution = sys.props.getOrElse("trapezoid.bench.distribution", "crossbar")
+  private val distribution = sys.props.getOrElse("trapezoid.bench.distribution", if (mediumScale || mediumSmoke) "benes" else "crossbar")
   require(Set("crossbar", "benes").contains(distribution))
   private val cfg = baseCfg.copy(preferDspMultipliers =
-    sys.props.get("trapezoid.bench.dsp").map(_.toBoolean).getOrElse(false),
+    sys.props.get("trapezoid.bench.dsp").map(_.toBoolean).getOrElse(mediumScale || mediumSmoke),
     useBenesDistribution = distribution == "benes")
   private val tileCfg = TrIpTileConfig(cfg, maxColumns = dimension,
     maxRowsOverride = if (paperScale) dimension else cfg.peRows * cfg.maxFibers)
@@ -94,7 +104,8 @@ object EndToEndCycleSimulation extends App {
     case EndToEndHardwareProfile.TrGtOnly => cfg.peRows + 1
     case EndToEndHardwareProfile.TrGsOnly => 2
   }
-  private val cacheCfg = if (paperScale) {
+  private val cacheCfg = if (mediumScale || mediumSmoke) mediumSystem.get.cache
+    else if (paperScale) {
     CacheConfig.paper(cacheClientCount)
   } else if (scaledPaperWorkload) {
     CacheConfig(
@@ -122,16 +133,18 @@ object EndToEndCycleSimulation extends App {
     GustavsonTileConfig(cfg,
       accumulatorEntries = if (scaledPaperWorkload) dimension
         else dimension * cfg.localBanks,
-      fifoDepthPerSubrow = if (paperScale || scaledPaperWorkload) 32 else 8,
-      bPrefetchDepth = if (paperScale || scaledPaperWorkload) 4 else 2),
+      fifoDepthPerSubrow = if (paperScale || scaledPaperWorkload || mediumScale || mediumSmoke) 32 else 8,
+      bPrefetchDepth = if (paperScale || scaledPaperWorkload || mediumScale || mediumSmoke) 4 else 2),
     cacheCfg,
     maxLinesPerRow = if (paperScale) 256
-      else if (scaledPaperWorkload) 32 else 8
+      else if (scaledPaperWorkload || mediumScale || mediumSmoke) 32 else 8
   )
   private val systemCfg = EndToEndSystemConfig(
-    matrixCfg, gustCfg, CacheClusterConfig(cacheCfg,
-      clusterCount = if (paperScale) 4 else 4),
+    matrixCfg, gustCfg, CacheClusterConfig(cacheCfg, clusterCount = 4),
     maxCResults = dimension * dimension)
+  if (mediumScale) require(systemCfg == UnifiedEndToEndRtlConfig("medium",
+    cfg.preferDspMultipliers, cfg.useBenesDistribution, outstanding),
+    "medium simulation and deployment must use the same sizing")
   private val fiberCacheCfg = FiberCacheConfig(cfg, cacheCfg)
 
   private val paperKernelDirectory = Paths.get(
@@ -208,7 +221,20 @@ object EndToEndCycleSimulation extends App {
     markPaperKernelHierarchical()
   }
   private val peFactory: TrapezoidConfig => TrapezoidPERowComponent =
-    if (paperScale || scaledPaperWorkload) {
+    if (mediumScale || mediumSmoke) {
+      val source = UnifiedMediumPeKernel.generate(cfg,
+        Paths.get("simWorkspace", s"unified-$benchmarkScale-kernel").toAbsolutePath)
+      if (mediumScale) {
+        val rtl = new String(Files.readAllBytes(source), StandardCharsets.UTF_8)
+        val start = rtl.indexOf(s"module ${UnifiedMediumPeKernel.definition} (")
+        require(start >= 0)
+        val end = rtl.indexOf(");", start)
+        require(end > start, s"missing PE port-list terminator in $source")
+        Files.write(source, (rtl.take(end + 2) + "\n  /*verilator hier_block*/" + rtl.drop(end + 2))
+          .getBytes(StandardCharsets.UTF_8))
+      }
+      core => new UnifiedMediumPeKernel(core, source)
+    } else if (paperScale || scaledPaperWorkload) {
       core => new PaperPERowBlackBox(core, paperKernelSources)
     } else {
       core => new TrapezoidPERow(core)
@@ -445,7 +471,7 @@ object EndToEndCycleSimulation extends App {
     .addSimulatorFlag("-CFLAGS -std=c++14")
     .addSimulatorFlag("-LDFLAGS -std=c++14")
     .addSimulatorFlag("-Wno-MODDUP")
-  if (paperScale) {
+  if (paperScale || mediumScale) {
     simConfig.addSimulatorFlag("--hierarchical")
     simConfig.addSimulatorFlag("--verilate-jobs 1")
     simConfig.addSimulatorFlag("--build-dep-bin /usr/bin/verilator_bin")
@@ -454,8 +480,14 @@ object EndToEndCycleSimulation extends App {
   }
 
   private val measurements = mutable.ArrayBuffer.empty[Measurement]
-  simConfig.compile(new UnifiedEndToEndSystem(systemCfg, peFactory,
-    hardwareProfile)).doSim { dut =>
+  private val compiled = if (mediumScale) {
+    val directory = Paths.get("simWorkspace", "unified-medium-rtl").toAbsolutePath
+    Files.createDirectories(directory)
+    val report = SpinalConfig(targetDirectory = directory.toString).generateVerilog(
+      new UnifiedEndToEndSystem(systemCfg, peFactory, hardwareProfile))
+    simConfig.compile(report)
+  } else simConfig.compile(new UnifiedEndToEndSystem(systemCfg, peFactory, hardwareProfile))
+  compiled.doSim { dut =>
     dut.clockDomain.forkStimulus(10)
     for (row <- 0 until cfg.peRows) dut.io.mrnProgram(row).valid #= false
     dut.io.clear #= false

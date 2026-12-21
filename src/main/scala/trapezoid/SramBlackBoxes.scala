@@ -26,7 +26,7 @@ class TrapezoidSyncSram(width: Int, depth: Int, ramStyle: String = "auto") exten
   addRTLPath("src/main/resources/rtl/TrapezoidSram.v")
 }
 
-class TrapezoidMaskedSyncSram(width: Int, depth: Int) extends BlackBox {
+class TrapezoidMaskedSyncSram(width: Int, depth: Int, ramStyle: String = "auto") extends BlackBox {
   require(width % 8 == 0)
   private val addressWidth = math.max(1, log2Up(depth))
   private val maskWidth = width / 8
@@ -35,6 +35,7 @@ class TrapezoidMaskedSyncSram(width: Int, depth: Int) extends BlackBox {
   addGeneric("DEPTH", depth)
   addGeneric("ADDR_WIDTH", addressWidth)
   addGeneric("MASK_WIDTH", maskWidth)
+  addGeneric("RAM_STYLE", ramStyle)
   setDefinitionName("TrapezoidMaskedSyncSram")
 
   val io = new Bundle {

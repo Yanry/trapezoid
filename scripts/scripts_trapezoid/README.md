@@ -88,8 +88,17 @@ TOP_NAME=TrapezoidDatapath SYNTH_PROFILE=medium \
 ```
 
 RTL is under `generated-datapath-medium`, reports under
-`dc_output_datapath/medium_dc_output`. Medium is currently an external-scheduler
-datapath profile; the Unified system generator does not accept `medium`.
+`dc_output_datapath/medium_dc_output`. The datapath profile uses an external scheduler. The separate Unified medium
+profile restores scheduling for 16x128 INT8 MACs, maxFibers=4 and a
+1 MiB/512-bit/26-client cache. Generate and synthesize it with the following commands.
+
+```bash
+sbt -batch 'set Compile / run / javaOptions := Seq("-Xmx24G", "-XX:+UseG1GC")' 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=medium --distribution=benes --dsp=true'
+TOP_NAME=UnifiedEndToEndSystem SYNTH_PROFILE=medium scripts/scripts_trapezoid/run_dc.sh
+```
+
+Unified RTL is under `generated-unified-medium`; it still needs platform AXI,
+DDR and PCIe integration. See section 9.10 for heap requirements and validation.
 
 For the medium external-control Beneš variant (120 DSP-hinted + 8 forced-LUT
 INT8 products per row), generate into its separate directory and explicitly

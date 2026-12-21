@@ -134,7 +134,7 @@ module TrapezoidBenesRouteControl #(
             broadcastLocalSource = broadcastSource >> broadcastLevel;
             broadcastBase = 2 * width - 2 * broadcastWidth;
             if (broadcastWidth > 2)
-                frameBroadcastControls[broadcastBase+(BASE_WIDTH'(broadcastLocalSource >> 1) << 1)] =
+                frameBroadcastControls[broadcastBase+((BASE_WIDTH'(broadcastLocalSource) >> 1) << 1)] =
                     (broadcastLocalSource & 1) != 0;
             else if (broadcastWidth == 2) begin
                 frameBroadcastControls[broadcastBase] = (broadcastLocalSource & 1) != 0;
@@ -426,7 +426,7 @@ module TrapezoidBenesRouteControl #(
                 for (integer bitIndex = 0; bitIndex < LANES; bitIndex = bitIndex + 1) begin
                     if (bitIndex < width) begin
                         workingControls[int'(frameBase[depth])+bitIndex] <= firstControls[bitIndex];
-                        workingControls[int'(frameBase[depth])+width+2*subnetControlWidth+bitIndex] <=
+                        workingControls[int'(frameBase[depth])+int'(width)+2*subnetControlWidth+bitIndex] <=
                             actualColor[bitIndex];
                     end
                 end

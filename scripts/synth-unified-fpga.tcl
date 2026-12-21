@@ -11,7 +11,6 @@ set top [env_or FPGA_TOP UnifiedEndToEndSystem]
 set scale [env_or FPGA_SCALE small]
 if {$top ni {UnifiedEndToEndSystem TrapezoidDatapath}} {error "Unsupported FPGA_TOP: $top"}
 if {$scale ni {small medium scaled-paper paper}} {error "Unsupported FPGA_SCALE: $scale"}
-if {$scale eq "medium" && $top ne "TrapezoidDatapath"} {error "medium requires FPGA_TOP=TrapezoidDatapath"}
 set default_rtl_dir [file join $repo_root generated-unified-$scale]
 set default_output [file join $repo_root target fpga-area-$scale]
 if {$top eq "TrapezoidDatapath"} {

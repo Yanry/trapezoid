@@ -394,7 +394,12 @@ class TrIpTileController(
     val rowChoice = Mux(packers(pe).io.selectedColumns < candidateColumns,
       packers(pe).io.selectedColumns, candidateColumns)
     val activeChoice = Mux(rowActive(pe), rowChoice, candidateColumns)
-    globalChoice = Mux(activeChoice < globalChoice, activeChoice, globalChoice)
+    // Name the combinational min at each row: reusing the nested expression
+    // in both compare and false branch otherwise doubles width-inference work
+    // per PE row. No register or scheduling cycle is introduced.
+    val nextChoice = UInt(fiberCounterWidth bits)
+    nextChoice := Mux(activeChoice < globalChoice, activeChoice, globalChoice)
+    globalChoice = nextChoice
   }
   io.plannedColumns := globalChoice
   io.candidateColumnCount := candidateColumns

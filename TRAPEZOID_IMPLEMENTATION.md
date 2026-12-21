@@ -2,6 +2,8 @@
 
 本文档说明当前工程如何对应 Trapezoid 论文中的计算阵列，以及当前 RTL 仿真可以证明什么、不能证明什么。文档中的“周期”均指仿真时钟周期，不等同于论文图表中的归一化性能数字。
 
+**2026-12-21 新增 Unified medium 完整系统配置。** 与已有外部调度 medium datapath 独立，使用 16×128 INT8、maxFibers=4、16-word PE 输入/输出、16-bit 坐标及 1 MiB/512-bit cache，复用四模式共享调度器。候选参数、生成验证与 U250 AXI/DDR/PCIe 接入边界见 9.10；下文先前“Unified 不支持 medium”的表述为历史状态。
+
 **2026-12-07 当前分支为 `optimize/crossbar-distribution`，从 v0.97（`eb43179`）新建。** 默认 PE 改用 A/B 直接多播 crossbar，移除主路径上的 Beneš 求解等待、控制缓存及 switch fabric。`useBenesDistribution=true` / `--distribution=benes` 只作为独立生成的对照配置；一个 PE 不同时实例化两种分发网络。历史 Beneš 结构和周期表仍保留，当前变体的实现、对照方法及测量结果见 9.5。它是面向部署的架构实验，不代表论文 Beneš 结构的等价门级复现。
 
 **2026-12-10 新增外部调度数据通路。** 在 v0.98（`f9d9e9a`）上增加独立 `TrapezoidDatapath`，不改动原完整系统：直接提供 PE 命令/响应、MRN 配置/temporal、buffer 和 cache/refill 接口，调度由外部完成。新生成器默认 **small + DSP 提示 + 完整 Beneš PE**，区别于原 Unified 生成器的默认 Crossbar、DSP=false。硬件边界、生成/综合命令和回放周期见 9.6。
@@ -1285,6 +1287,91 @@ sbt -batch 'Test/runMain trapezoid.DatapathReplayCycleSimulation --scale=medium 
 small Crossbar 的 24 项回归也与原 `target/datapath-replay-crossbar.csv` 全部 12 列及文件字节一致，周期增加项为 **0**，SHA-256 保持 `f73da08114dcaa4e8de41204aeee5a6cca313fc658014f0a44c04feb300e91b3`。small 本身继续保留动态 MRN 功能，本轮检查公共代码改动未引入回归。两组对照记录为 `target/static-mrn-cycle-comparison.json`；本轮源码、RTL 哈希及验证边界为 `target/static-mrn-deployment-manifest.json`。
 
 本轮没有运行实际 DC/Vivado 综合、布局布线或 Z19 上板，因此只能确认控制存储已从 RTL 中移除且上述仿真周期不变。不能宣称实际节省了 44,860 LUT，也不能从流水级不变推断 WNS/Fmax 一定保持。
+
+## 9.10 Unified medium：恢复四模式共享调度（2026-12-21）
+
+`UnifiedEndToEndRtlConfig("medium", true, true)` 新增完整系统 sizing。它与 9.7–9.9 外部调度 datapath 的 medium 是两个独立配置：保留后者的 `maxFibers=2`、8-bit coordinate、小 buffer 等参数，不通过改动后者恢复系统调度。Unified 使用以下候选部署参数；生成成功不等于已通过 U250 布线或 PCIe 集成。
+
+| 项目 | Unified medium |
+| --- | --- |
+| 阵列/精度 | 16 PE × 128 signed INT8 MAC，32-bit accumulator，16-bit coordinate |
+| A/B fiber / 输出 | maxFibers=4，fiberWidth=128，cacheLineWords=16，outputLanes=16 |
+| 分发 | 内部 Beneš solver + fabric，externalBenesControl=false |
+| 乘法映射 | DSP 提示全部 2048 lane，lutMultipliersPerRow=0 |
+| MRN | 静态默认 policy，programmableMrn=false；保留四模式和 temporal 复用 |
+| local buffer | 每 PE 4 banks × 128 lines × 4×32 bit=8 KiB，共 128 KiB，block RAM 提示 |
+| TrGT source FIFO | 每 subrow 32 sources，depthPerSource=128/32=4，满足 ≥2 |
+| cache | 512-bit/64 B line，4 clusters，每 cluster 4 banks×1024 sets×1 way，共 1 MiB |
+| cache client | 2×4+16+2=26 |
+| 并发 | 每 client 8 credits，每 bank 4 MSHR，全局 4 refill channels |
+| 地址/请求 ID | 24-bit **line address**，13-bit requestId |
+| Gustavson | fifoDepthPerSubrow=32，bPrefetchDepth=4，maxLinesPerRow=32，elementsPerLine=16 |
+| 当前描述符容量 | 最大 M=N=128，最多 1 个 K tile（K≤128）；IP tile 最多 64 行×128 列 |
+
+16-bit coordinate 不表示当前前端可直接接受任意 65536 维矩阵。扩大矩阵边界或 K tile 数仍须修改 matrix/descriptor sizing、地址区域和 buffer 容量。每 B 非零记录为 25 bit（valid+INT8+16-bit column），512-bit line 按现接口最多承载 16 项；mask fiber 记录为 1169 bit，跨 3 个 cache line。TrGT requestId 中 group/source/line 分别占 1/7/5 bit，故使用 13 bit；地址以 line 为单位，在 AXI 包装中需乘 64，不能当 byte address 使用。
+
+**展开时修复。** 直接采用 paper 的两级入口 `m2sPipe` 和一级 route pipe，会通过 TrGT `command.fire → responsesPending → temporal.valid → MRN ready → PE command.ready` 形成组合环路。Unified medium 显式设 `useWidePePipeline=false`，使用原深度 4 command FIFO 和深度 2 route FIFO，以占用寄存状态切断 ready 反馈。9359-bit union command 继续使用已有 2048-bit 分片机制。MFIU 压紧网络将组合级显式赋给命名 wire，避免 Spinal 1.7 对嵌套表达式 DAG 反复遍历；不增加寄存器或改变布尔选择功能。
+
+TrIP 的 16-row `globalChoice` 最小值链也将每行输出接到命名 UInt wire，避免前级同时出现在比较/选择分支中造成表达式重复展开。仍按所有活动行的最小容量选择，不改变优先级、列数或调度拍数。
+
+**共享和打包。** 原 Unified 的 `sharedTile` 例化 `ModeSharedTileController`，内部一套 PE array 和一套每行 local SRAM，IP/TrGT/TrGS 只保留各自控制、状态与数据供给路径。TrIP 的 `packers`、`globalChoice` 与 Dispatch 已有连接：按所有活动 PE 的容量约束选全局可接受列数，失败响应不提交并按单 B/单 A 拆分。因此本轮复用原连接，没有再例化第二套 packer 或 PE。1/2/3/4 列定向测试只证明容量选择；Beneš 多播可路由性是另一约束，真实无解仍可能增加子批次。
+
+**存储映射。** `TrapezoidConfig.localRamStyle` 新增默认 auto，Unified medium 设为 block。它传到 `BankedLocalBuffer` 的 masked SRAM；Verilog 新增 `RAM_STYLE` 参数和 `ram_style` 提示，保留一周期同步读、输出保持、字节写掩码和原 read-during-write 行为。cache data 也提示 block；tag、FIFO、仲裁、MSHR 不统一强制为 BRAM。当前没有实现/验证 URAM 专用读写冲突语义，不能把设置 ultra 当作已完成 URAM 绑定。
+
+```bash
+# 完整阵列 Scala 展开较大，16 GiB heap 可能不足；本机使用下式增大生成进程 heap：
+sbt -batch 'set Compile / run / javaOptions := Seq("-Xmx24G", "-XX:+UseG1GC")' 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=medium --distribution=benes --dsp=true'
+```
+
+输出 `generated-unified-medium/UnifiedEndToEndSystem.v` 及同目录依赖文件；生成器 medium CLI 默认 DSP=true/Beneš，仍建议显式指定。Scala 单参数调用 `UnifiedEndToEndRtlConfig("medium")` 也选择 DSP 和内部 Beneš。生成器和对应仿真均可追加 `--outstanding=8` 调整每个 cache client 的在途请求上限。该参数同步改变每个 cluster 内的顺序队列和响应队列深度，以及跨 cluster 顺序队列深度。
+
+medium 生成器先在 `pe-kernel/` 生成真实 `MediumKernel_TrapezoidPERow`，再以同接口 RTL 黑盒引用到完整系统，最终将 PE 定义合并到上述顶层文件。前缀隔离 PE/helper 与调度器 helper 模块命名。它只是生成内存优化，每个 PE 实例仍有独立的寄存器、控制求解器和乘法器。综合按原三个文件读取，不要再同时读 `pe-kernel` 副本，否则重复定义；完整仿真通过 `addRTLPath` 读取单独 kernel 并进行层次编译。
+
+```bash
+TOP_NAME=UnifiedEndToEndSystem SYNTH_PROFILE=medium scripts/scripts_trapezoid/run_dc.sh
+FPGA_TOP=UnifiedEndToEndSystem FPGA_SCALE=medium FPGA_PART=xcu250-figd2104-2L-e \
+  FPGA_OUT=target/unified-medium-u250 FPGA_CLOCK_NS=10 FPGA_ROUTE=1 \
+  vivado -mode batch -source scripts/synth-unified-fpga.tcl
+```
+
+**验证入口和边界。**
+
+```bash
+sbt -batch 'testOnly trapezoid.UnifiedMediumConfigSpec'
+# 缩比 PE，但真实 1 MiB/512-bit/26-client cache，四模式完整 descriptor→C write response：
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=medium-smoke --samples=1 --measurements=target/unified-medium-smoke.csv'
+# 真正 16×128、128×128 输入的完整 RTL；耗时/内存显著高于 smoke：
+scripts/run-unified-medium.sh --samples=1 --measurements=target/unified-medium-cycles.csv
+```
+
+medium-smoke 是明确的测试专用配置：1 PE×16 lane、fiberWidth=8、16×16 输入，仍保留 maxFibers/outputLanes/cacheLineWords=4/16/16、16-bit 坐标、深度 128 local SRAM，以及 Unified medium 的完整 cache 组织。不可把其周期作为完整阵列结果。完整 medium 使用真实 Spinal RTL 并按 PE 做 Verilator 分层；脚本处理本机 Verilator 的递归程序路径，不改变硬件。
+
+本轮配置和动态 packer 测试通过。128 路 PE 通过 Verilator lint，Beneš 求解器通过排列、多播和广播验证。medium-smoke 四模式×六类稀疏度 24 项真实 Verilator 矩阵校验通过，直接展开与分层引用 PE 的测量 CSV 完全一致，包括每条握手摘要。计时从 descriptor 接受，到最终 C 写响应退休；含 CSR pointer walking、缓存 miss/refill、内部调度、Beneš 在线控制等待、计算、结果反压及 C 写响应。仿真外部 memory driver 的读/写延迟是模型参数，不是 U250 DDR 实测延迟。
+
+**完整阵列检查。** 已使用上述 24 GiB heap 命令生成 16×128 的 RTL。按顶层实例关系检查，1 个共享控制器连接 16 行 PE、16 个 DynamicColumnPacker、16 个本地 buffer、32 个内部求解器和 32 个 Beneš fabric。4 个 BankedReadCache 分布在同一个 ClusteredReadCache 中。每行 PE 的 1889 个命名端口均与单独生成的 PE 定义匹配，每行 128 个乘积带 DSP 属性。部署只读 `UnifiedEndToEndSystem.v`、`TrapezoidSram.v` 和 `TrapezoidBenesRouteControl.sv`。
+
+整机 Verilator 5.022 严格 lint 因 238 条警告返回非零，含 137 条 UNSIGNED、69 条 CMPCONST、29 条右移结果位宽收缩及 3 条除法操作数扩展。未报告缺失模块、端口连接或组合环路错误。整机尚未达到零警告标准。查看 `target/unified-medium-top-lint.log` 或在输出目录复查。
+
+```bash
+verilator --lint-only --top-module UnifiedEndToEndSystem UnifiedEndToEndSystem.v TrapezoidSram.v TrapezoidBenesRouteControl.sv
+```
+
+本轮未完成 16×128 整机周期仿真，未运行 Vivado 综合或上板测试。应在完整阵列验证跨 64 行 IP tile 的地址边界、TrGT 多源索引及 TrGS 输出分组后再做板级性能判断。
+
+**缩比回归记录**（medium-smoke，1×16，读延迟 12 拍、写延迟 6 拍，每类 1 个样本）。以下为 `totalCycles`，仅用于复现回归，不可用于预测 16×128 性能。
+
+| A × B | DenseIp | TrIp | TrGt | TrGs |
+| --- | ---: | ---: | ---: | ---: |
+| HS × HS | 3494 | 912 | 419 | 349 |
+| HS × MS | 3515 | 933 | 461 | 349 |
+| HS × D | 3539 | 957 | 524 | 349 |
+| MS × MS | 3925 | 1923 | 3402 | 1786 |
+| MS × D | 4366 | 2576 | 7336 | 1786 |
+| D × D | 4390 | 4662 | 25846 | 6720 |
+
+**U250 接入边界。** 此顶层提供 descriptor、4 路 cache refill stream 及 C write request/response，尚不是 PCIe IP 或 Vitis RTL kernel。后续需添加 AXI-Lite 控制/描述符寄存器、refill→512-bit AXI4 DDR read 桥、C write→AXI4 write 桥并在 B response 完成时退休写事务；明确读 ID/reorder、line→byte 地址、burst 边界、错误/复位排空及 clock/reset。再接 U250 的平台 shell（XRT/Vitis 或自建 PCIe+DDR 工程）。1 MiB cache 与 2048 DSP lane 都是配置/映射意图；不能由此断言整机时序、BRAM/URAM、LUT 和 SLR 布局可满足平台预算。
+
+这里前端的 CSR pointer walking 指 **Compressed Sparse Row（压缩稀疏行）矩阵格式**，不表示已经提供 AXI-Lite 控制状态寄存器。两类接口需分别实现和验证。
 
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 

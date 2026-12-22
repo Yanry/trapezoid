@@ -13,14 +13,17 @@ import spinal.lib._
 class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
   require(cfg.macLanes == cfg.distributionWidth,
     "MFIU Benes source packing requires a power-of-two MAC count")
-  private val pairCount = cfg.maxFibers * cfg.maxFibers
+  private val folded = cfg.foldMfiu
+  private val parallelRows = if (folded) 1 else cfg.maxFibers
+  private val pairCount = parallelRows * cfg.maxFibers
   private val routeValidOffset = 0
   private val routeAFiberOffset = routeValidOffset + 1
   private val routeBFiberOffset = routeAFiberOffset + cfg.fiberIndexWidth
   private val routeCoordinateOffset = routeBFiberOffset + cfg.fiberIndexWidth
   private val routeAValueOffset = routeCoordinateOffset + cfg.fiberValueIndexWidth
   private val routeBValueOffset = routeAValueOffset + cfg.fiberValueIndexWidth
-  private val routeASourceOffset = routeBValueOffset + cfg.fiberValueIndexWidth
+  private val routeASourceOffset = if (folded) routeCoordinateOffset
+    else routeBValueOffset + cfg.fiberValueIndexWidth
   private val routeBSourceOffset = routeASourceOffset + cfg.macLaneIndexWidth
   private val routeWidth = routeBSourceOffset + cfg.macLaneIndexWidth
   private val sourceValidOffset = 0
@@ -67,6 +70,24 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
     level
   }
 
+  // Shared shift decode across the entries. Explicit wires bound the
+  // expression DAG traversed by Spinal during elaboration.
+  private def shiftEntries(entries: Vector[Bits], count: UInt,
+      capacity: Int, width: Int): Vector[Bits] = {
+    val zero = B(0, width bits)
+    var shifted = entries.padTo(capacity, zero)
+    for (bit <- 0 until log2Up(capacity)) {
+      val previous = shifted
+      val distance = 1 << bit
+      shifted = Vector.tabulate(capacity) { i =>
+        val selected = Bits(width bits)
+        selected := Mux(count(bit), if (i < distance) zero else previous(i - distance), previous(i))
+        selected
+      }
+    }
+    shifted
+  }
+
   /** Stable hierarchical compaction of pair-major route candidates.
     *
     * Each node concatenates two already compacted streams by shifting the
@@ -95,26 +116,7 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
         U(capacity, storedCountWidth bits), left.count.resize(storedCountWidth))
 
       val zeroEntry = B(0, entryWidth bits)
-      var shiftedRight = Vector.tabulate(capacity) { index =>
-        if (index < right.entries.length) right.entries(index) else zeroEntry
-      }
-      var distance = 1
-      var stage = 0
-      while (distance < capacity) {
-        val previous = shiftedRight
-        shiftedRight = Vector.tabulate(capacity) { index =>
-          val shifted = if (index >= distance) previous(index - distance)
-            else zeroEntry
-          // Materialize each combinational stage. Otherwise Spinal 1.7 walks
-          // the shared nested expression DAG repeatedly at four-fiber width.
-          val selected = Bits(entryWidth bits)
-          selected := Mux(leftStoredCount(stage), shifted, previous(index))
-          selected
-        }
-        distance *= 2
-        stage += 1
-      }
-
+      val shiftedRight = shiftEntries(right.entries, leftStoredCount, capacity, entryWidth)
       val entries = Vector.tabulate(capacity) { index =>
         val leftEntry = if (index < left.entries.length) left.entries(index)
           else zeroEntry
@@ -131,6 +133,9 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
   }
 
   val io = new Bundle {
+    val run = if (folded) in Bool() else null
+    val complete = if (folded) out Bool() else null
+    val consume = if (folded) in Bool() else null
     val aValid = in Vec(Bool(), cfg.maxFibers)
     val aMask = in Vec(Bits(cfg.fiberWidth bits), cfg.maxFibers)
     val aValues = in Vec(
@@ -148,37 +153,47 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
     val overflow = out Bool()
   }
 
-  // Intersections are first formed independently for each A/B fiber pair.
-  // This mirrors the paper's parallel MFIU organization and avoids a single
-  // maxFibers^2 * fiberWidth-long prefix dependency.
-  val pairMasks = Vec(Bits(cfg.fiberWidth bits), pairCount)
-  for (a <- 0 until cfg.maxFibers; b <- 0 until cfg.maxFibers) {
-    val pair = a * cfg.maxFibers + b
-    pairMasks(pair) := Mux(io.aValid(a) && io.bValid(b),
-      io.aMask(a) & io.bMask(b), B(0, cfg.fiberWidth bits))
-  }
-
-  // The shift unit's compressed-value ranks depend only on one source fiber.
-  // Build each rank network once and share it across all destination lanes.
-  val aValueRanks = Vec(
-    Vec(UInt(cfg.fiberValueIndexWidth bits), cfg.fiberWidth), cfg.maxFibers)
-  val bValueRanks = Vec(
-    Vec(UInt(cfg.fiberValueIndexWidth bits), cfg.fiberWidth), cfg.maxFibers)
-  for (fiber <- 0 until cfg.maxFibers) {
-    val aPrefix = parallelPrefix((0 until cfg.fiberWidth).map { coordinate =>
-      io.aMask(fiber)(coordinate).asUInt.resize(cfg.matchCountWidth)
-    })
-    val bPrefix = parallelPrefix((0 until cfg.fiberWidth).map { coordinate =>
-      io.bMask(fiber)(coordinate).asUInt.resize(cfg.matchCountWidth)
-    })
-    aValueRanks(fiber)(0) := 0
-    bValueRanks(fiber)(0) := 0
-    for (coordinate <- 1 until cfg.fiberWidth) {
-      aValueRanks(fiber)(coordinate) := aPrefix(coordinate - 1).resized
-      bValueRanks(fiber)(coordinate) := bPrefix(coordinate - 1).resized
+  // The FIFO head remains stable until consume. Scan only live A fibers
+  // in ascending order. An empty command completes in one step.
+  private val scan = if (folded) new Area {
+    val visited = Reg(Bits(cfg.maxFibers bits)) init 0
+    val available = io.aValid.asBits & ~visited
+    val next = OHMasking.first(available)
+    val index = if (cfg.maxFibers == 1) U(0, 1 bits) else OHToUInt(next)
+    val mask = MuxOH(next, io.aMask)
+    val done = RegInit(False)
+    val step = io.run && !done
+    when(step) {
+      visited := visited | next
+      done := !(available & ~next).orR
     }
+    when(io.consume) {
+      visited := 0
+      done := False
+    }
+    io.complete := done
+  } else null
+
+  val pairMasks = Vec(Bits(cfg.fiberWidth bits), pairCount)
+  for (a <- 0 until parallelRows; b <- 0 until cfg.maxFibers) {
+    val valid = if (folded) scan.next.orR else io.aValid(a)
+    val mask = if (folded) scan.mask else io.aMask(a)
+    pairMasks(a * cfg.maxFibers + b) := Mux(valid && io.bValid(b),
+      mask & io.bMask(b), B(0, cfg.fiberWidth bits))
   }
 
+  // Only the original diagnostic route format exports compressed-value ranks.
+  private def valueRanks(masks: Vec[Bits]) = if (!folded) {
+    Vector.tabulate(cfg.maxFibers) { fiber =>
+      val prefix = parallelPrefix((0 until cfg.fiberWidth).map(i => masks(fiber)(i).asUInt))
+      Vector.tabulate(cfg.fiberWidth)(i => if (i == 0) U(0, cfg.fiberValueIndexWidth bits)
+        else prefix(i - 1).resize(cfg.fiberValueIndexWidth))
+    }
+  } else Vector.empty
+  private val aValueRanks = valueRanks(io.aMask)
+  private val bValueRanks = valueRanks(io.bMask)
+
+  // Participation and source numbering always span the entire command.
   val aCoordinateUnion = (0 until cfg.maxFibers).map { fiber =>
     Mux(io.aValid(fiber), io.aMask(fiber), B(0, cfg.fiberWidth bits))
   }.reduce(_ | _)
@@ -295,54 +310,67 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
       S(0, cfg.dataWidth bits))
   }
 
+  // Share one selected A rank per coordinate across all B fibers.
+  private val aRanks = Vector.tabulate(parallelRows, cfg.fiberWidth) { (a, k) =>
+    val ranks = (0 until cfg.maxFibers).map { i =>
+      (aSourceOffsets(i) + aParticipatingRanks(i)(k)).resize(cfg.macLaneIndexWidth)
+    }
+    if (folded) MuxOH(scan.next, ranks) else ranks(a)
+  }
   private val candidates = for {
-    a <- 0 until cfg.maxFibers
+    a <- 0 until parallelRows
     b <- 0 until cfg.maxFibers
     coordinate <- 0 until cfg.fiberWidth
   } yield {
-    val pair = a * cfg.maxFibers + b
+    val aIndex = if (folded) scan.index else U(a, cfg.fiberIndexWidth bits)
+    val bRank = (bSourceOffsets(b) + bParticipatingRanks(b)(coordinate))
+      .resize(cfg.macLaneIndexWidth)
+    val extra = if (folded) B(0, 0 bits) else
+      bValueRanks(b)(coordinate).asBits ## aValueRanks(a)(coordinate).asBits ##
+        B(coordinate, cfg.fiberValueIndexWidth bits)
     val route = Bits(routeWidth bits)
-    route := 0
-    route(routeValidOffset) := pairMasks(pair)(coordinate)
-    route(routeAFiberOffset + cfg.fiberIndexWidth - 1 downto routeAFiberOffset) :=
-      U(a, cfg.fiberIndexWidth bits).asBits
-    route(routeBFiberOffset + cfg.fiberIndexWidth - 1 downto routeBFiberOffset) :=
-      U(b, cfg.fiberIndexWidth bits).asBits
-    route(routeCoordinateOffset + cfg.fiberValueIndexWidth - 1 downto
-      routeCoordinateOffset) := U(coordinate, cfg.fiberValueIndexWidth bits).asBits
-    route(routeAValueOffset + cfg.fiberValueIndexWidth - 1 downto
-      routeAValueOffset) := aValueRanks(a)(coordinate).asBits
-    route(routeBValueOffset + cfg.fiberValueIndexWidth - 1 downto
-      routeBValueOffset) := bValueRanks(b)(coordinate).asBits
-    route(routeASourceOffset + cfg.macLaneIndexWidth - 1 downto
-      routeASourceOffset) := (aSourceOffsets(a) +
-        aParticipatingRanks(a)(coordinate)).resize(cfg.macLaneIndexWidth).asBits
-    route(routeBSourceOffset + cfg.macLaneIndexWidth - 1 downto
-      routeBSourceOffset) := (bSourceOffsets(b) +
-        bParticipatingRanks(b)(coordinate)).resize(cfg.macLaneIndexWidth).asBits
+    route := bRank.asBits ## aRanks(a)(coordinate).asBits ## extra ##
+      B(b, cfg.fiberIndexWidth bits) ## aIndex.asBits ##
+      pairMasks(a * cfg.maxFibers + b)(coordinate)
     route
   }
   private val compacted = compactEntries(candidates, routeWidth)
   require(compacted.entries.length == cfg.macLanes)
-  io.count := compacted.count
-  io.overflow := compacted.count > cfg.macLanes
+  private val result = if (folded) {
+    val count = Reg(UInt(cfg.matchCountWidth bits)) init 0
+    val entries = Vector.fill(cfg.macLanes)(Reg(Bits(routeWidth bits)))
+    val shifted = shiftEntries(compacted.entries, count, cfg.macLanes, routeWidth)
+    when(scan.step) {
+      count := count + compacted.count
+      for (lane <- entries.indices) {
+        // Once full, keep counting but never wrap the write position.
+        when(count <= lane && shifted(lane)(0)) { entries(lane) := shifted(lane) }
+      }
+    }
+    when(io.consume) { count := 0 }
+    CompactedEntries(entries, count)
+  } else compacted
+  io.count := result.count
+  io.overflow := result.count > cfg.macLanes
 
   for (lane <- 0 until cfg.macLanes) {
-    val route = compacted.entries(lane)
-    io.routes(lane).valid := route(routeValidOffset)
+    val route = result.entries(lane)
+    io.routes(lane).valid := (if (folded) result.count > lane else route(routeValidOffset))
     io.routes(lane).aFiber := route(
       routeAFiberOffset + cfg.fiberIndexWidth - 1 downto routeAFiberOffset).asUInt
     io.routes(lane).bFiber := route(
       routeBFiberOffset + cfg.fiberIndexWidth - 1 downto routeBFiberOffset).asUInt
-    io.routes(lane).coordinate := route(
-      routeCoordinateOffset + cfg.fiberValueIndexWidth - 1 downto
-        routeCoordinateOffset).asUInt
-    io.routes(lane).aValueIndex := route(
-      routeAValueOffset + cfg.fiberValueIndexWidth - 1 downto
-        routeAValueOffset).asUInt
-    io.routes(lane).bValueIndex := route(
-      routeBValueOffset + cfg.fiberValueIndexWidth - 1 downto
-        routeBValueOffset).asUInt
+    if (!folded) {
+      io.routes(lane).coordinate := route(
+        routeCoordinateOffset + cfg.fiberValueIndexWidth - 1 downto
+          routeCoordinateOffset).asUInt
+      io.routes(lane).aValueIndex := route(
+        routeAValueOffset + cfg.fiberValueIndexWidth - 1 downto
+          routeAValueOffset).asUInt
+      io.routes(lane).bValueIndex := route(
+        routeBValueOffset + cfg.fiberValueIndexWidth - 1 downto
+          routeBValueOffset).asUInt
+    }
     io.routes(lane).aSourceIndex := spreadSourceIndex(route(
       routeASourceOffset + cfg.macLaneIndexWidth - 1 downto
         routeASourceOffset).asUInt)
@@ -425,17 +453,29 @@ class OperandDistributionNetwork(cfg: TrapezoidConfig) extends Component {
   * data path.
   */
 class BenesDistributionFabric(cfg: TrapezoidConfig) extends Component {
+  private val piped = cfg.pipelineBenes
   private val fabricWidth = cfg.distributionWidth
   private val controlWidth = cfg.benesControlWidth
   private val payloadWidth = cfg.dataWidth + 1
 
   val io = new Bundle {
+    val advance = if (piped) in Bool() else null
     val sources = in Vec(Bits(payloadWidth bits), cfg.macLanes)
     val controls = in Bits(controlWidth bits)
     val outputs = out Vec(Bits(payloadWidth bits), cfg.macLanes)
   }
 
-  private def route(inputs: Vector[Bits], controls: Vector[Bool]): Vector[Bits] = {
+  // Width 8 spans the central five switch levels. The enclosing
+  // subnets' return selects must cross both register boundaries too.
+  private def route(data: Vector[Bits], bits: Vector[Bool]): Vector[Bits] = {
+    val middle = piped && data.length == 8
+    val inputs = if (middle) data.map(x => RegNextWhen(x, io.advance)) else data
+    val controls = if (middle) bits.map(x => RegNextWhen(x, io.advance)) else bits
+    val result = switches(inputs, controls)
+    if (middle) result.map(x => RegNextWhen(x, io.advance)) else result
+  }
+
+  private def switches(inputs: Vector[Bits], controls: Vector[Bool]): Vector[Bits] = {
     require(inputs.nonEmpty && (inputs.length & (inputs.length - 1)) == 0)
     if (inputs.length == 1) {
       inputs
@@ -465,9 +505,10 @@ class BenesDistributionFabric(cfg: TrapezoidConfig) extends Component {
       val lastControls = controls.takeRight(width)
       Vector.tabulate(width) { output =>
         val switch = output / 2
-        val select = lastControls(output)
-        if (output % 2 == 0) Mux(select, lower(switch), upper(switch))
-        else Mux(select, lower(switch), upper(switch))
+        val raw = lastControls(output)
+        val select = if (piped && width > 8)
+          RegNextWhen(RegNextWhen(raw, io.advance), io.advance) else raw
+        Mux(select, lower(switch), upper(switch))
       }
     }
   }
@@ -566,6 +607,8 @@ class BenesRouteControlBlackBox(cfg: TrapezoidConfig) extends BlackBox {
   addGeneric("INDEX_WIDTH", cfg.macLaneIndexWidth)
   addGeneric("STAGES", cfg.benesStageCount)
   addGeneric("CONTROL_WIDTH", cfg.benesControlWidth)
+  addGeneric("SEARCH_PARALLELISM",
+    if (cfg.benesSearchParallelism == 0) cfg.macLanes else cfg.benesSearchParallelism)
   setDefinitionName("TrapezoidBenesRouteControl")
 
   val io = new Bundle {
@@ -805,6 +848,7 @@ class BenesBroadcastNetwork(cfg: TrapezoidConfig) extends Component {
   val controlGenerator = new BenesBroadcastControlGenerator(cfg)
   val fabric = new BenesDistributionFabric(cfg)
   controlGenerator.io.sourceIndex := io.sourceIndex
+  if (cfg.pipelineBenes) fabric.io.advance := True
   fabric.io.sources := io.sources
   fabric.io.controls := controlGenerator.io.controls
   io.outputs := fabric.io.outputs

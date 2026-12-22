@@ -45,8 +45,11 @@ object UnifiedEndToEndRtlConfig {
       useBenesDistribution: Boolean = false,
       outstanding: Option[Int] = None): EndToEndSystemConfig = {
     val (sizedCore, dimension) = core(scale)
+    val folded = scale == "medium" && useBenesDistribution
     val cfg = sizedCore.copy(preferDspMultipliers = preferDspMultipliers,
-      useBenesDistribution = useBenesDistribution)
+      useBenesDistribution = useBenesDistribution,
+      foldMfiu = folded, pipelineBenes = folded,
+      benesSearchParallelism = if (folded) 32 else 0)
     val paperScale = scale == "paper"
     val scaledPaper = scale == "scaled-paper"
     val medium = scale == "medium"

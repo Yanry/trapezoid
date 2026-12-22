@@ -2,7 +2,8 @@ module TrapezoidBenesRouteControl #(
     parameter integer LANES = 128,
     parameter integer INDEX_WIDTH = $clog2(LANES),
     parameter integer STAGES = 2 * INDEX_WIDTH - 1,
-    parameter integer CONTROL_WIDTH = LANES * STAGES
+    parameter integer CONTROL_WIDTH = LANES * STAGES,
+    parameter integer SEARCH_PARALLELISM = LANES
 ) (
     input wire clk,
     input wire reset,
@@ -18,7 +19,13 @@ module TrapezoidBenesRouteControl #(
     output reg [31:0] backtrackCount
 );
     localparam integer DEPTH_WIDTH = (INDEX_WIDTH > 1) ? $clog2(INDEX_WIDTH) : 1;
-    localparam integer BASE_WIDTH = $clog2(CONTROL_WIDTH + 1);
+    localparam integer SCAN = SEARCH_PARALLELISM == 0 ? LANES : SEARCH_PARALLELISM;
+    localparam integer CHUNKS = LANES / SCAN;
+    localparam integer CW = CHUNKS > 1 ? $clog2(CHUNKS) : 1;
+    initial begin
+        if (SCAN > LANES || LANES % SCAN != 0)
+            $error("SEARCH_PARALLELISM must divide LANES");
+    end
     typedef enum logic [3:0] {
         IDLE, INITIALIZE, COLOR_GRAPH, BUILD_CHILDREN, PUSH_LOWER,
         RETRY_ORIENTATION, RETURN_SUCCESS, RETURN_FAILURE, OUTPUT_RESULT
@@ -28,8 +35,8 @@ module TrapezoidBenesRouteControl #(
     reg [DEPTH_WIDTH-1:0] depth;
     reg [LANES-1:0] frameValid [0:INDEX_WIDTH-1];
     reg [LANES*INDEX_WIDTH-1:0] frameSources [0:INDEX_WIDTH-1];
-    reg [BASE_WIDTH-1:0] frameBase [0:INDEX_WIDTH-1];
-    reg [2:0] frameNode [0:INDEX_WIDTH-1];
+    // Heap index of each recursive frame. No variable write offsets.
+    reg [INDEX_WIDTH-1:0] frameNode [0:INDEX_WIDTH-1];
     reg [LANES-1:0] assigned [0:INDEX_WIDTH-1];
     reg [LANES-1:0] expanded [0:INDEX_WIDTH-1];
     reg [LANES-1:0] baseColor [0:INDEX_WIDTH-1];
@@ -44,7 +51,6 @@ module TrapezoidBenesRouteControl #(
 
     logic [INDEX_WIDTH:0] width;
     logic [INDEX_WIDTH-1:0] subnetWidth;
-    logic [BASE_WIDTH-1:0] subnetControlWidth;
     logic [INDEX_WIDTH-1:0] selectedVertex;
     logic [INDEX_WIDTH-1:0] sourceSelected;
     logic [INDEX_WIDTH-1:0] sourceOther;
@@ -71,14 +77,8 @@ module TrapezoidBenesRouteControl #(
     logic [11:0] base4Controls;
     logic base4Legal;
     logic frameSingleSource;
-    logic [CONTROL_WIDTH-1:0] frameBroadcastControls;
-    logic [CONTROL_WIDTH-1:0] frameControlMask;
     integer broadcastLane;
-    integer broadcastLevel;
     logic [INDEX_WIDTH-1:0] broadcastSource;
-    logic [INDEX_WIDTH:0] broadcastWidth;
-    logic [INDEX_WIDTH-1:0] broadcastLocalSource;
-    logic [BASE_WIDTH-1:0] broadcastBase;
     logic broadcastFound;
     logic fixedOrientationLegal;
     localparam logic [LANES-1:0] FIXED_COLOR = {LANES/2{2'b10}};
@@ -125,27 +125,6 @@ module TrapezoidBenesRouteControl #(
                 frameSources[depth][broadcastLane*INDEX_WIDTH +: INDEX_WIDTH] != broadcastSource)
                 frameSingleSource = 1'b0;
         end
-        frameBroadcastControls = '0;
-        broadcastWidth = 0;
-        broadcastLocalSource = 0;
-        broadcastBase = 0;
-        for (broadcastLevel = 0; broadcastLevel < INDEX_WIDTH; broadcastLevel = broadcastLevel + 1) begin
-            broadcastWidth = width >> broadcastLevel;
-            broadcastLocalSource = broadcastSource >> broadcastLevel;
-            broadcastBase = 2 * width - 2 * broadcastWidth;
-            if (broadcastWidth > 2)
-                frameBroadcastControls[broadcastBase+((BASE_WIDTH'(broadcastLocalSource) >> 1) << 1)] =
-                    (broadcastLocalSource & 1) != 0;
-            else if (broadcastWidth == 2) begin
-                frameBroadcastControls[broadcastBase] = (broadcastLocalSource & 1) != 0;
-                frameBroadcastControls[broadcastBase+1] = (broadcastLocalSource & 1) != 0;
-            end
-        end
-        if (LANES == 16)
-            frameControlMask = '0;
-        else
-            frameControlMask = {CONTROL_WIDTH{1'b1}} >>
-                (CONTROL_WIDTH - width * (STAGES - 2 * depth));
     end
 
     generate if (LANES >= 4) begin : base_four
@@ -228,11 +207,10 @@ module TrapezoidBenesRouteControl #(
         always_comb begin
             width = '0;
             subnetWidth = '0;
-            subnetControlWidth = '0;
             case (depth)
-                0: begin width = 5'd16; subnetWidth = 4'd8; subnetControlWidth = 7'd40; end
-                1: begin width = 5'd8; subnetWidth = 4'd4; subnetControlWidth = 7'd12; end
-                2: begin width = 5'd4; subnetWidth = 4'd2; subnetControlWidth = 7'd2; end
+                0: begin width = 5'd16; subnetWidth = 4'd8; end
+                1: begin width = 5'd8; subnetWidth = 4'd4; end
+                2: begin width = 5'd4; subnetWidth = 4'd2; end
                 default: begin end
             endcase
         end
@@ -240,15 +218,51 @@ module TrapezoidBenesRouteControl #(
         always_comb begin
             width = (INDEX_WIDTH+1)'(LANES >> depth);
             subnetWidth = INDEX_WIDTH'(width >> 1);
-            subnetControlWidth = BASE_WIDTH'(subnetWidth * (STAGES - 2 * depth - 2));
         end
     end endgenerate
+
+    // Select one window once, outside the input-lane loop. Subsequent
+    // chunks retain earlier writes, including the original last-match priority.
+    logic [CW-1:0] chunk;
+    logic [LANES-1:0] partialControls;
+    wire scanDone = (int'(chunk) + 1) * SCAN >= int'(width);
+    wire [SCAN*INDEX_WIDTH-1:0] scanSources =
+        frameSources[depth][int'(chunk)*SCAN*INDEX_WIDTH +: SCAN*INDEX_WIDTH];
+    wire [SCAN-1:0] scanValid = frameValid[depth][int'(chunk)*SCAN +: SCAN];
+    wire [SCAN-1:0] scanColors = actualColor[int'(chunk)*SCAN +: SCAN];
+
+    always_ff @(posedge clk or posedge reset) begin
+        if (reset) begin
+            chunk <= '0;
+            partialControls <= '0;
+        end else if (state == BUILD_CHILDREN && !scanDone) begin
+            chunk <= chunk + 1'b1;
+            partialControls <= firstControls;
+        end else begin
+            chunk <= '0;
+            partialControls <= '0;
+        end
+    end
+
+    always_comb begin
+        firstControls = partialControls;
+        sourcePair = '0;
+        for (integer portIndex = 0; portIndex < LANES; portIndex = portIndex + 1) begin
+            for (outputIndex = 0; outputIndex < SCAN; outputIndex = outputIndex + 1) begin
+                sourcePair = scanSources[outputIndex*INDEX_WIDTH +: INDEX_WIDTH] >> 1;
+                if (portIndex < width && outputIndex < width && scanValid[outputIndex] &&
+                    sourcePair == INDEX_WIDTH'(portIndex >> 1) &&
+                    scanColors[outputIndex] == ((portIndex & 1) != 0))
+                    firstControls[portIndex] = scanSources[outputIndex*INDEX_WIDTH];
+            end
+        end
+    end
 
     always_comb begin
         selectedVertex = 0;
         frontierFound = 1'b0;
         seedFound = 1'b0;
-        invalidSource = (LANES == 16 && depth > 2);
+        invalidSource = (LANES == 16 && int'(depth) > 2);
         for (inputIndex = 0; inputIndex < LANES; inputIndex = inputIndex + 1) begin
             if (inputIndex < width && frameValid[depth][inputIndex]) begin
                 if (int'(frameSources[depth][inputIndex*INDEX_WIDTH +: INDEX_WIDTH]) >= width)
@@ -272,11 +286,9 @@ module TrapezoidBenesRouteControl #(
 
         sourceSelected = frameSources[depth][selectedVertex*INDEX_WIDTH +: INDEX_WIDTH];
         sourceOther = 0;
-        sourcePair = 0;
         neighbours = '0;
         graphConflict = 1'b0;
         actualColor = '0;
-        firstControls = '0;
         upperValid = '0;
         lowerValid = '0;
         upperSources = '0;
@@ -311,17 +323,6 @@ module TrapezoidBenesRouteControl #(
                 componentCount[depth][INDEX_WIDTH-1:0];
         end
 
-        for (inputIndex = 0; inputIndex < LANES; inputIndex = inputIndex + 1) begin
-            if (inputIndex < width) begin
-                for (outputIndex = 0; outputIndex < LANES; outputIndex = outputIndex + 1) begin
-                    sourcePair = frameSources[depth][outputIndex*INDEX_WIDTH +: INDEX_WIDTH] >> 1;
-                    if (outputIndex < width && frameValid[depth][outputIndex] &&
-                        sourcePair == INDEX_WIDTH'(inputIndex >> 1) &&
-                        actualColor[outputIndex] == ((inputIndex & 1) != 0))
-                        firstControls[inputIndex] = frameSources[depth][outputIndex*INDEX_WIDTH];
-                end
-            end
-        end
         for (pairIndex = 0; pairIndex < LANES / 2; pairIndex = pairIndex + 1) begin
             if (pairIndex < subnetWidth) begin
                 upperValid[pairIndex] =
@@ -349,85 +350,82 @@ module TrapezoidBenesRouteControl #(
             (nextFlip >> componentCount[depth]) == '0;
     end
 
-    // Disjoint register slices keep the 16-lane layout free of dynamic writes.
-    // Heap nodes: root=0, width-8=1/2, width-4=3/4/5/6.
-    function automatic integer small_node_base(input integer node);
-        case (node)
-            0: small_node_base = 0;
-            1: small_node_base = 16;
-            2: small_node_base = 56;
-            3: small_node_base = 24;
-            4: small_node_base = 36;
-            5: small_node_base = 64;
-            6: small_node_base = 76;
-            default: small_node_base = 0;
-        endcase
+    // Preorder control layout: first switches, upper, lower, last switches.
+    // All indices below are elaboration constants. Width four owns its whole
+    // 12-bit base case, larger nodes own only their first and last stages.
+    function automatic integer node_base(input integer level, input integer position);
+        integer w;
+        node_base = 0;
+        w = LANES;
+        for (integer step = level - 1; step >= 0; step = step - 1) begin
+            node_base = node_base + w;
+            w = w / 2;
+            if (((position >> step) & 1) != 0)
+                node_base = node_base + w * (2 * $clog2(w) - 1);
+        end
     endfunction
 
-    generate if (LANES == 16) begin : fixed_control_writes
-        wire initializeNonempty = state == INITIALIZE &&
-            (|frameValid[depth]) && !invalidSource;
-        wire broadcastWrite = initializeNonempty && width > 4 && frameSingleSource;
-        for (genvar segment = 0; segment < 10; segment = segment + 1) begin : slice
-            localparam integer NODE = segment < 6 ? segment / 2 : segment - 3;
-            localparam integer NODE_WIDTH = NODE == 0 ? 16 : NODE < 3 ? 8 : 4;
-            localparam integer NODE_BITS = NODE_WIDTH * (2 * $clog2(NODE_WIDTH) - 1);
-            localparam integer SLICE_WIDTH = NODE_WIDTH == 4 ? 12 : NODE_WIDTH;
-            localparam integer OFFSET = small_node_base(NODE) +
-                ((segment < 6 && segment % 2 != 0) ? NODE_BITS - NODE_WIDTH : 0);
-            localparam integer PARENT = (NODE == 3 || NODE == 4) ? 1 :
-                (NODE == 5 || NODE == 6) ? 2 : NODE;
-            always_ff @(posedge clk or posedge reset) begin
-                if (reset)
-                    workingControls[OFFSET +: SLICE_WIDTH] <= '0;
-                else if (state == IDLE && startValid)
-                    workingControls[OFFSET +: SLICE_WIDTH] <= '0;
-                else if (broadcastWrite && frameNode[depth] == 0)
-                    workingControls[OFFSET +: SLICE_WIDTH] <=
-                        frameBroadcastControls[OFFSET +: SLICE_WIDTH];
-                else begin
-                    if (PARENT != 0) begin
-                        if (broadcastWrite && frameNode[depth] == 3'(PARENT))
-                            workingControls[OFFSET +: SLICE_WIDTH] <=
-                                frameBroadcastControls[OFFSET-small_node_base(PARENT) +: SLICE_WIDTH];
-                    end
-                    if (NODE_WIDTH == 4) begin
-                        if (initializeNonempty && width == 4 && frameNode[depth] == 3'(NODE))
-                            workingControls[OFFSET +: SLICE_WIDTH] <= SLICE_WIDTH'(base4Controls);
-                    end else if (state == BUILD_CHILDREN && frameNode[depth] == 3'(NODE)) begin
-                        if (segment % 2 == 0)
-                            workingControls[OFFSET +: SLICE_WIDTH] <= firstControls[SLICE_WIDTH-1:0];
-                        else
-                            workingControls[OFFSET +: SLICE_WIDTH] <= actualColor[SLICE_WIDTH-1:0];
-                    end
-                end
-            end
-        end
-    end else begin : generic_control_writes
+    wire initializeNonempty = state == INITIALIZE && (|frameValid[depth]) && !invalidSource;
+    wire broadcastWrite = initializeNonempty && width > 4 && frameSingleSource;
+    wire [INDEX_WIDTH-1:0] currentNode = frameNode[depth];
+    generate if (LANES == 2) begin : two_ports
         always_ff @(posedge clk or posedge reset) begin
-            if (reset)
-                workingControls <= '0;
-            else if (state == IDLE && startValid)
-                workingControls <= '0;
-            else if (state == INITIALIZE && (|frameValid[depth]) && !invalidSource) begin
-                if (width == 4) begin
-                    for (integer bitIndex = 0; bitIndex < 12; bitIndex = bitIndex + 1)
-                        workingControls[int'(frameBase[depth])+bitIndex] <= base4Controls[bitIndex];
-                end else if (width == 2) begin
-                    workingControls[frameBase[depth]] <=
-                        frameValid[depth][0] && frameSources[depth][0];
-                    workingControls[frameBase[depth]+1] <=
-                        frameValid[depth][1] && frameSources[depth][INDEX_WIDTH];
-                end else if (frameSingleSource) begin
-                    workingControls <= (workingControls & ~(frameControlMask << frameBase[depth])) |
-                        (frameBroadcastControls << frameBase[depth]);
+            if (reset) workingControls <= '0;
+            else if (state == IDLE && startValid) workingControls <= '0;
+            else if (initializeNonempty)
+                workingControls <= {frameValid[depth][1] && frameSources[depth][INDEX_WIDTH],
+                                    frameValid[depth][0] && frameSources[depth][0]};
+        end
+    end else begin : fixed_control_writes
+        for (genvar lev = 0; lev < INDEX_WIDTH-1; lev++) begin : level
+            localparam integer W = LANES >> lev;
+            localparam integer N = 1 << lev;
+            localparam integer BITS = W * (2 * $clog2(W) - 1);
+            for (genvar pos = 0; pos < N; pos++) begin : node
+                localparam integer BASE = node_base(lev, pos);
+                wire selected = currentNode == INDEX_WIDTH'(N-1+pos);
+                // A broadcast clears its entire subtree, including stale
+                // choices from earlier orientations. Only the all-upper path
+                // has nonzero selects. Each ancestor is a constant decode.
+                wire [lev:0] clearSubtree;
+                wire [lev:0] onUpperPath;
+                for (genvar anc = 0; anc <= lev; anc++) begin : ancestor
+                    localparam integer DROP = lev - anc;
+                    localparam integer PARENT = (1 << anc) - 1 + (pos >> DROP);
+                    assign clearSubtree[anc] = broadcastWrite && currentNode == INDEX_WIDTH'(PARENT);
+                    assign onUpperPath[anc] = clearSubtree[anc] && (((pos >> DROP) << DROP) == pos);
                 end
-            end else if (state == BUILD_CHILDREN) begin
-                for (integer bitIndex = 0; bitIndex < LANES; bitIndex = bitIndex + 1) begin
-                    if (bitIndex < width) begin
-                        workingControls[int'(frameBase[depth])+bitIndex] <= firstControls[bitIndex];
-                        workingControls[int'(frameBase[depth])+int'(width)+2*subnetControlWidth+bitIndex] <=
-                            actualColor[bitIndex];
+                wire [INDEX_WIDTH-1:0] src = broadcastSource >> (lev - int'(depth));
+                wire [W-1:0] first;
+                for (genvar pair = 0; pair < W/2; pair++) begin : broadcast_pair
+                    assign first[2*pair +: 2] = {1'b0, (|onUpperPath) && src == INDEX_WIDTH'(2*pair+1)};
+                end
+                wire [1:0] center = {2{(|onUpperPath) && src[1]}};
+                if (W == 4) begin : leaf
+                    always_ff @(posedge clk or posedge reset) begin
+                        if (reset) workingControls[BASE +: 12] <= '0;
+                        else if (state == IDLE && startValid) workingControls[BASE +: 12] <= '0;
+                        else if (|clearSubtree)
+                            workingControls[BASE +: 12] <= {6'b0, center, first};
+                        else if (initializeNonempty && selected)
+                            workingControls[BASE +: 12] <= base4Controls;
+                    end
+                end else begin : branch
+                    localparam integer LAST = BASE + BITS - W;
+                    always_ff @(posedge clk or posedge reset) begin
+                        if (reset) begin
+                            workingControls[BASE +: W] <= '0;
+                            workingControls[LAST +: W] <= '0;
+                        end else if (state == IDLE && startValid) begin
+                            workingControls[BASE +: W] <= '0;
+                            workingControls[LAST +: W] <= '0;
+                        end else if (|clearSubtree) begin
+                            workingControls[BASE +: W] <= first;
+                            workingControls[LAST +: W] <= '0;
+                        end else if (state == BUILD_CHILDREN && scanDone && selected) begin
+                            workingControls[BASE +: W] <= firstControls[W-1:0];
+                            workingControls[LAST +: W] <= actualColor[W-1:0];
+                        end
                     end
                 end
             end
@@ -453,10 +451,7 @@ module TrapezoidBenesRouteControl #(
                     if (startValid && startReady) begin
                         frameValid[0] <= routeValid;
                         frameSources[0] <= sourceIndices;
-                        if (LANES == 16)
-                            frameNode[0] <= '0;
-                        else
-                            frameBase[0] <= '0;
+                        frameNode[0] <= '0;
                         depth <= '0;
                         state <= INITIALIZE;
                     end
@@ -506,16 +501,13 @@ module TrapezoidBenesRouteControl #(
                         state <= BUILD_CHILDREN;
                     end
                 end
-                BUILD_CHILDREN: begin
+                BUILD_CHILDREN: if (scanDone) begin
                     savedLowerValid[depth] <= lowerValid;
                     savedLowerSources[depth] <= lowerSources;
                     waitingLower[depth] <= 1'b0;
                     frameValid[depth+1] <= upperValid;
                     frameSources[depth+1] <= upperSources;
-                    if (LANES == 16)
-                        frameNode[depth+1] <= (frameNode[depth] << 1) + 3'd1;
-                    else
-                        frameBase[depth+1] <= frameBase[depth] + BASE_WIDTH'(width);
+                    frameNode[depth+1] <= (frameNode[depth] << 1) + INDEX_WIDTH'(1);
                     depth <= depth + 1'b1;
                     state <= INITIALIZE;
                 end
@@ -523,10 +515,7 @@ module TrapezoidBenesRouteControl #(
                     waitingLower[depth] <= 1'b1;
                     frameValid[depth+1] <= savedLowerValid[depth];
                     frameSources[depth+1] <= savedLowerSources[depth];
-                    if (LANES == 16)
-                        frameNode[depth+1] <= (frameNode[depth] << 1) + 3'd2;
-                    else
-                        frameBase[depth+1] <= frameBase[depth] + BASE_WIDTH'(width) + subnetControlWidth;
+                    frameNode[depth+1] <= (frameNode[depth] << 1) + INDEX_WIDTH'(2);
                     depth <= depth + 1'b1;
                     state <= INITIALIZE;
                 end

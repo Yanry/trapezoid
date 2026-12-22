@@ -6,10 +6,12 @@ import spinal.core.sim._
 
 class UnifiedMediumConfigSpec extends AnyFunSuite {
   test("medium full-width PE elaborates with internal Benes and four fibers") {
-    val cfg = UnifiedEndToEndRtlConfig("medium", true, true).core.copy(peRows = 1)
-    SpinalConfig(targetDirectory = "target/unified-medium-pe-check",
-      debugComponents = scala.collection.mutable.HashSet[Class[_]](classOf[TrapezoidPERow]))
-      .generateVerilog(new TrapezoidPERow(cfg))
+    val cfg = UnifiedEndToEndRtlConfig("medium").core
+    val kernel = UnifiedMediumPeKernel.generate(cfg,
+      java.nio.file.Paths.get("target/unified-medium-pe-check"))
+    val lines = scala.io.Source.fromFile(kernel.toFile)
+    try assert(lines.getLines().exists(_.contains(".SEARCH_PARALLELISM")))
+    finally lines.close()
   }
   test("Unified medium has shared-array scheduler capacity and 1 MiB 512-bit cache") {
     val system = UnifiedEndToEndRtlConfig("medium")
@@ -20,6 +22,13 @@ class UnifiedMediumConfigSpec extends AnyFunSuite {
     assert(narrower.cache.capacityBytes == system.cache.capacityBytes)
     assertThrows[IllegalArgumentException](UnifiedEndToEndRtlConfig("medium", true, true, Some(0)))
     val c = system.core
+    assert(c.foldMfiu && c.pipelineBenes && c.benesSearchParallelism == 32)
+    for (base <- Seq(UnifiedEndToEndRtlConfig("small", true, true).core,
+      UnifiedEndToEndRtlConfig("medium", true, false).core,
+      TrapezoidDatapathConfig("medium", true, true).core)) {
+      assert(!base.foldMfiu && !base.pipelineBenes && base.benesSearchParallelism == 0)
+    }
+    assertThrows[IllegalArgumentException](c.copy(benesSearchParallelism = 31))
     assert(c.peRows == 16 && c.macLanes == 128 && c.fiberWidth == 128)
     assert(c.maxFibers == 4 && c.outputLanes == 16 && c.cacheLineWords == 16)
     assert(c.coordinateWidth == 16 && c.dataWidth == 8 && c.accumulatorWidth == 32)

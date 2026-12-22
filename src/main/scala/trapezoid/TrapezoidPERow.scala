@@ -268,12 +268,18 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   val routeControlsReady = Bool()
   val aRouteRoutable = Bool()
   val bRouteRoutable = Bool()
-  val sparseRouteNeedsControl = useSparseTripRoute &&
+  val routeCommit = Bool()
+  val fabricAdvance = if (cfg.pipelineBenes) Bool() else null
+  val mfiuReady = if (cfg.foldMfiu) {
+    mfiu.io.run := inputStage.valid && useSparseTripRoute
+    mfiu.io.consume := routeCommit && useSparseTripRoute
+    !useSparseTripRoute || mfiu.io.complete
+  } else True
+  val sparseRouteNeedsControl = mfiuReady && useSparseTripRoute &&
     mfiu.io.count =/= 0 && !mfiu.io.overflow
   // Elaboration selects one physical distribution architecture.
   val aDistributed = Vec(SInt(cfg.dataWidth bits), cfg.macLanes)
   val bDistributed = Vec(SInt(cfg.dataWidth bits), cfg.macLanes)
-  val routeCommit = Bool()
   val routedOverflow = Bool()
   // Exposed only for legacy Beneš fault-injection tests.
   val aResult = if (cfg.useBenesDistribution && !cfg.externalBenesControl)
@@ -285,6 +291,10 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
     // Controls and fibers share the atomic descriptor FIFO and backpressure.
     val aBenesFabric = new BenesDistributionFabric(cfg)
     val bBenesFabric = new BenesDistributionFabric(cfg)
+    if (cfg.pipelineBenes) {
+      aBenesFabric.io.advance := fabricAdvance
+      bBenesFabric.io.advance := fabricAdvance
+    }
     aBenesFabric.io.controls := input.trip.aControls
     bBenesFabric.io.controls := input.trip.bControls
     for (lane <- 0 until cfg.macLanes) {
@@ -309,6 +319,10 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
     val bFastControls = new RestrictedBenesRouteControlGenerator(cfg)
     val aBenesFabric = new BenesDistributionFabric(cfg)
     val bBenesFabric = new BenesDistributionFabric(cfg)
+    if (cfg.pipelineBenes) {
+      aBenesFabric.io.advance := fabricAdvance
+      bBenesFabric.io.advance := fabricAdvance
+    }
     val aSent = RegInit(False)
     val bSent = RegInit(False)
     val aResultValid = RegInit(False)
@@ -588,10 +602,55 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
         (!aRouteRoutable || !bRouteRoutable)), gustRouteErrors.orR))
 
   val routeInput = Stream(PERowRoutePayload(cfg))
-  routeInput.valid := inputStage.valid && routeControlsReady
-  routeInput.payload := routed
-  inputStage.ready := routeInput.ready && routeControlsReady
-  routeCommit := routeInput.fire
+  val prepared = mfiuReady && routeControlsReady
+  if (cfg.pipelineBenes) {
+    val firstValid = RegInit(False)
+    val secondValid = RegInit(False)
+    val empty = !firstValid && !secondValid
+    fabricAdvance := !secondValid || routeInput.ready
+    // Commit retires the FIFO head and its solver/cache state exactly once,
+    // independently of an older command retiring at the fabric output.
+    inputStage.ready := prepared && Mux(useSparseTripRoute, fabricAdvance,
+      empty && routeInput.ready)
+    val launch = inputStage.fire && useSparseTripRoute
+    when(fabricAdvance) {
+      firstValid := launch
+      secondValid := firstValid
+    }
+    val bypass = empty && !useSparseTripRoute
+    routeInput.valid := secondValid || (bypass && inputStage.valid)
+
+    // Only IP metadata crosses these cuts. The operands are already delayed
+    // by the fabric. Never sample its output using the *next* command's mode.
+    def aligned[T <: Data](field: T): T = {
+      val first = RegNextWhen(field, launch)
+      val second = RegNextWhen(first, fabricAdvance && firstValid)
+      Mux(secondValid, second, field)
+    }
+    val out = routeInput.payload
+    out.mode := aligned(routed.mode)
+    out.endOfTile := aligned(routed.endOfTile)
+    out.responseTag := aligned(routed.responseTag)
+    out.overflow := aligned(routed.overflow)
+    out.selectedColumns := aligned(routed.selectedColumns)
+    out.effectualMacs := aligned(routed.effectualMacs)
+    out.tripATags := aligned(routed.tripATags)
+    out.tripBTags := aligned(routed.tripBTags)
+    out.laneValid := aligned(routed.laneValid)
+    out.laneAFiber := aligned(routed.laneAFiber)
+    out.laneBFiber := aligned(routed.laneBFiber)
+    for (lane <- 0 until cfg.macLanes) {
+      out.laneAOperand(lane) := Mux(secondValid, aDistributed(lane), routed.laneAOperand(lane))
+      out.laneBOperand(lane) := Mux(secondValid, bDistributed(lane), routed.laneBOperand(lane))
+    }
+    out.gustRow := Mux(secondValid, routed.gustRow.getZero, routed.gustRow)
+    out.gustColumn := Mux(secondValid, routed.gustColumn.getZero, routed.gustColumn)
+  } else {
+    routeInput.valid := inputStage.valid && prepared
+    routeInput.payload := routed
+    inputStage.ready := routeInput.ready && prepared
+  }
+  routeCommit := inputStage.fire
   routedOverflow := routed.overflow
   val routeStage = if (cfg.macLanes > 64 && cfg.useWidePePipeline) {
     routeInput.m2sPipe()

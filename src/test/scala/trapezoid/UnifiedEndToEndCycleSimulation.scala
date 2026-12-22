@@ -65,11 +65,15 @@ object EndToEndCycleSimulation extends App {
 
   private val outstanding = sys.props.get("trapezoid.bench.outstanding").map(_.toInt)
   require(mediumScale || mediumSmoke || outstanding.isEmpty, "--outstanding is for Unified medium only")
+  private val distribution = sys.props.getOrElse("trapezoid.bench.distribution",
+    if (mediumScale || mediumSmoke) "benes" else "crossbar")
+  require(Set("crossbar", "benes").contains(distribution))
   private val mediumSystem = if (mediumScale || mediumSmoke)
     Some(UnifiedEndToEndRtlConfig("medium", preferDspMultipliers = true,
-      useBenesDistribution = true, outstanding = outstanding)) else None
+      useBenesDistribution = distribution == "benes", outstanding = outstanding)) else None
   private val baseCfg = if (mediumScale) mediumSystem.get.core
-    else if (mediumSmoke) mediumSystem.get.core.copy(peRows = 1, macLanes = 16, fiberWidth = 8)
+    else if (mediumSmoke) mediumSystem.get.core.copy(peRows = 1, macLanes = 16, fiberWidth = 8,
+      benesSearchParallelism = if (distribution == "benes") 4 else 0)
     else if (paperScale) TrapezoidConfig.paper
     else if (scaledPaperWorkload) TrapezoidConfig.paper.copy(peRows = 1)
     else TrapezoidConfig(
@@ -87,8 +91,6 @@ object EndToEndCycleSimulation extends App {
       localDepthPerBank = 32,
       responseFifoDepth = 2
     )
-  private val distribution = sys.props.getOrElse("trapezoid.bench.distribution", if (mediumScale || mediumSmoke) "benes" else "crossbar")
-  require(Set("crossbar", "benes").contains(distribution))
   private val cfg = baseCfg.copy(preferDspMultipliers =
     sys.props.get("trapezoid.bench.dsp").map(_.toBoolean).getOrElse(mediumScale || mediumSmoke),
     useBenesDistribution = distribution == "benes")

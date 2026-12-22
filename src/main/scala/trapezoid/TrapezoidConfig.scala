@@ -31,9 +31,17 @@ case class TrapezoidConfig(
     lutMultipliersPerRow: Int = 0,
     // Deployment may retain only the built-in per-dataflow MRN policies.
     programmableMrn: Boolean = true,
-    localRamStyle: String = "auto"
+    localRamStyle: String = "auto",
+    foldMfiu: Boolean = false,
+    pipelineBenes: Boolean = false,
+    benesSearchParallelism: Int = 0
 ) {
   require(dataWidth > 0)
+  require(benesSearchParallelism == 0 ||
+    (benesSearchParallelism > 0 && macLanes % benesSearchParallelism == 0),
+    "Benes search parallelism must be zero or a positive divisor of macLanes")
+  require(!pipelineBenes || (useBenesDistribution && macLanes >= 16),
+    "pipelined Benes requires a Benes fabric of at least 16 lanes")
   require(Set("auto", "block", "distributed", "registers", "ultra").contains(localRamStyle))
   require(fiberWidth >= 2)
   require(maxFibers >= 1 && maxFibers <= 4,

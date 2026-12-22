@@ -265,9 +265,77 @@ class TrapezoidPERowSpec extends AnyFunSuite {
     }
   }
 
+  if (useBenesDistribution) test("folded PE drains sparse commands before dense and Gustavson bypasses") {
+    val c = cfg.copy(fiberWidth = 16, macLanes = 16, maxFibers = 4, outputLanes = 16,
+      foldMfiu = true, pipelineBenes = true, benesSearchParallelism = 4)
+    simConfig.compile(new TrapezoidPERow(c)).doSim { dut =>
+      dut.clockDomain.forkStimulus(10)
+      clearInputs(dut, c)
+      val modes = Vector(TrapezoidDataflow.DenseIp) ++ Vector.fill(20)(TrapezoidDataflow.TrIp) ++
+        Vector.fill(4)(Vector(TrapezoidDataflow.TrGs, TrapezoidDataflow.TrIp,
+          TrapezoidDataflow.DenseIp, TrapezoidDataflow.TrIp, TrapezoidDataflow.TrGt)).flatten
+      val cmd = dut.io.command.payload
+      val rng = new scala.util.Random(834)
+      var sent, received, cycle = 0
+      var blocked = false
+      while (received < modes.size && cycle < 2000) {
+        dut.io.response.ready #= (cycle > 100 && rng.nextBoolean())
+        dut.io.command.valid #= sent < modes.size
+        if (sent < modes.size) {
+          cmd.mode #= modes(sent)
+          cmd.responseTag #= sent % 16
+          cmd.endOfTile #= (sent % 3 == 0)
+          val mask = if (modes(sent) == TrapezoidDataflow.DenseIp) 65535 else 1
+          cmd.trip.a(2).valid #= true
+          cmd.trip.a(2).mask #= mask
+          cmd.trip.a(2).tag #= sent
+          cmd.trip.b(1).valid #= true
+          cmd.trip.b(1).mask #= mask
+          cmd.trip.b(1).tag #= sent + 1
+          for (k <- 0 until 16) {
+            cmd.trip.a(2).values(k) #= sent + 1
+            cmd.trip.b(1).values(k) #= -2
+          }
+          cmd.gustavson.a(0).valid #= true
+          cmd.gustavson.a(0).row #= sent
+          cmd.gustavson.a(0).value #= sent + 1
+          cmd.gustavson.b(0).valid #= true
+          cmd.gustavson.b(0).column #= sent + 1
+          cmd.gustavson.b(0).value #= -2
+        }
+        sleep(1)
+        if (dut.io.command.valid.toBoolean) {
+          if (dut.io.command.ready.toBoolean) sent += 1 else blocked = true
+        }
+        if (dut.io.response.valid.toBoolean) {
+          val r = dut.io.response.payload
+          val result = r.results(0)
+          val n = if (modes(received) == TrapezoidDataflow.DenseIp) 16 else 1
+          assert(r.mode.toEnum == modes(received) && r.responseTag.toInt == received % 16)
+          assert(!r.overflow.toBoolean && r.count.toInt == 1 && result.valid.toBoolean)
+          assert(result.row.toInt == received && result.column.toInt == received + 1)
+          assert(result.value.toInt == -2 * (received + 1) * n)
+          assert(result.endOfTile.toBoolean == (received % 3 == 0))
+          if (dut.io.response.ready.toBoolean) received += 1
+        }
+        dut.clockDomain.waitSampling()
+        cycle += 1
+      }
+      assert(blocked && received == modes.size)
+      assert(dut.io.benesPerformance.commands.toLong == modes.count(_ == TrapezoidDataflow.TrIp))
+    }
+  }
+
   test("backtracking TrIP commands retain operands and tags under response backpressure") {
-    val routedCfg = cfg.copy(fiberWidth = 8, maxFibers = 4,
-      macLanes = 16, outputLanes = 16)
+    checkBackpressure(cfg.copy(fiberWidth = 8, maxFibers = 4, macLanes = 16, outputLanes = 16))
+  }
+
+  if (useBenesDistribution) test("folded PE preserves backtracking, empty and overflow results") {
+    checkBackpressure(cfg.copy(fiberWidth = 8, maxFibers = 4, macLanes = 16, outputLanes = 16,
+      foldMfiu = true, pipelineBenes = true, benesSearchParallelism = 4))
+  }
+
+  private def checkBackpressure(routedCfg: TrapezoidConfig): Unit = {
     val backtrackingA = Vector(224, 206, 18, 34)
     val backtrackingB = Vector(160, 33, 198, 1)
     val commands = Vector(

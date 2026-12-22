@@ -193,9 +193,9 @@ case class IntersectionRoute(cfg: TrapezoidConfig) extends Bundle {
   val valid = Bool()
   val aFiber = UInt(cfg.fiberIndexWidth bits)
   val bFiber = UInt(cfg.fiberIndexWidth bits)
-  val coordinate = UInt(cfg.fiberValueIndexWidth bits)
-  val aValueIndex = UInt(cfg.fiberValueIndexWidth bits)
-  val bValueIndex = UInt(cfg.fiberValueIndexWidth bits)
+  val coordinate = if (!cfg.foldMfiu) UInt(cfg.fiberValueIndexWidth bits) else null
+  val aValueIndex = if (!cfg.foldMfiu) UInt(cfg.fiberValueIndexWidth bits) else null
+  val bValueIndex = if (!cfg.foldMfiu) UInt(cfg.fiberValueIndexWidth bits) else null
   val aSourceIndex = UInt(cfg.macLaneIndexWidth bits)
   val bSourceIndex = UInt(cfg.macLaneIndexWidth bits)
 }

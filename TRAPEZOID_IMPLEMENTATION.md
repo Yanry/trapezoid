@@ -2,6 +2,8 @@
 
 本文档说明当前工程如何对应 Trapezoid 论文中的计算阵列，以及当前 RTL 仿真可以证明什么、不能证明什么。文档中的“周期”均指仿真时钟周期，不等同于论文图表中的归一化性能数字。
 
+**2026-12-22 Unified medium 的内部 Beneš 路径启用折叠 MFIU、32 路分批求解和 4+5+4 交换流水。** 实现、缩比周期与复现命令见 9.11。
+
 **2026-12-21 新增 Unified medium 完整系统配置。** 与已有外部调度 medium datapath 独立，使用 16×128 INT8、maxFibers=4、16-word PE 输入/输出、16-bit 坐标及 1 MiB/512-bit cache，复用四模式共享调度器。候选参数、生成验证与 U250 AXI/DDR/PCIe 接入边界见 9.10；下文先前“Unified 不支持 medium”的表述为历史状态。
 
 **2026-12-07 当前分支为 `optimize/crossbar-distribution`，从 v0.97（`eb43179`）新建。** 默认 PE 改用 A/B 直接多播 crossbar，移除主路径上的 Beneš 求解等待、控制缓存及 switch fabric。`useBenesDistribution=true` / `--distribution=benes` 只作为独立生成的对照配置；一个 PE 不同时实例化两种分发网络。历史 Beneš 结构和周期表仍保留，当前变体的实现、对照方法及测量结果见 9.5。它是面向部署的架构实验，不代表论文 Beneš 结构的等价门级复现。
@@ -1372,6 +1374,61 @@ verilator --lint-only --top-module UnifiedEndToEndSystem UnifiedEndToEndSystem.v
 **U250 接入边界。** 此顶层提供 descriptor、4 路 cache refill stream 及 C write request/response，尚不是 PCIe IP 或 Vitis RTL kernel。后续需添加 AXI-Lite 控制/描述符寄存器、refill→512-bit AXI4 DDR read 桥、C write→AXI4 write 桥并在 B response 完成时退休写事务；明确读 ID/reorder、line→byte 地址、burst 边界、错误/复位排空及 clock/reset。再接 U250 的平台 shell（XRT/Vitis 或自建 PCIe+DDR 工程）。1 MiB cache 与 2048 DSP lane 都是配置/映射意图；不能由此断言整机时序、BRAM/URAM、LUT 和 SLR 布局可满足平台预算。
 
 这里前端的 CSR pointer walking 指 **Compressed Sparse Row（压缩稀疏行）矩阵格式**，不表示已经提供 AXI-Lite 控制状态寄存器。两类接口需分别实现和验证。
+
+## 9.11 Unified medium 的折叠 MFIU 与三级 Beneš（2026-12-22）
+
+本节以 v0.103（`6ee9827`）为基线。9.10 的周期表保留作对照。生成器在 `--scale=medium --distribution=benes` 时自动启用 `foldMfiu=true`、`pipelineBenes=true`、`benesSearchParallelism=32`。这些是 `TrapezoidConfig` 的 Scala 参数，分别可以关闭。small、Crossbar 和外部调度 datapath 保持原有默认配置。在线求解器的固定切片写入由各宽度共用。
+
+| 每行的结构 | v0.103 | 本版 |
+| --- | --- | --- |
+| A × B × K 逻辑范围 | 4×4×128 | 4×4×128 |
+| 每拍 mask 求交 | 16 对 | 4 对 |
+| 候选路由 | 2048 × 40 bit | 512 × 19 bit |
+| 每个求解器首级控制搜索 | 128 × 128 | 128 × 32 |
+| A、B 交换网络 | 13 级组合 | 4 + 5 + 4，两处寄存 |
+| 阵列、乘法器和 MRN | 16×128，INT8，DSP 提示 | 保持原配置 |
+
+### 命令如何推进
+
+1. **MFIU** 在 FIFO 队首保持命令，用 `visited` 顺序选取有效 A 槽，跳过无效槽，每拍并行处理四条 B。空命令用一拍完成。全局参与掩码和源编号覆盖整条命令，跨拍复用的 B 元素保持同一源号。压紧后只携带 valid、两个 2-bit fiber ID、两个 7-bit source index。原 coordinate 和两个 value index 仅在未折叠配置中导出。按已累计数量追加路由，保留前 128 条并继续统计真实总数。溢出沿用原调度器拆批重试。
+2. **求解器** 等待 `complete` 后检查快速路径、缓存和在线求解。A、B 独立并行。只有 `BUILD_CHILDREN` 中的首级开关选择按 32 路分批。宽度为 128、64、32 时分别扫描 4、2、1 拍。最后一批完成才写固定切片并递归。回溯时重新扫描，广播覆盖整棵子树以清除旧方向。染色、四路基础求解及失败返回仍保留。
+3. **交换网络** 在宽度 8 子网的输入、输出处插入寄存器。外层返回选择位同步延迟两拍。稀疏命令被接收时释放 MFIU 和控制缓存请求，数据、标签、有效位、计数与错误状态一起推进。下游阻塞且第二级有数据时，两个网络和元数据同时暂停。单 A、单 B 满掩码 DenseIp 直通，TrGT 和 TrGS 也直通。直通命令先等旧稀疏命令排空。
+
+### 实测结果和边界
+
+- 实际 128 lane MFIU 通过 64 组用例，包含空命令、非连续槽、重复 B 源和 2048 个匹配的溢出。128 路 fabric 通过 256 拍随机数据、控制字及暂停测试。完整宽度单 PE 通过 Verilator lint，单行 Unified 调度器与 cache 通过 SpinalHDL 展开。
+- `scripts/check-folded-benes.sh` 用本地 v0.103 原求解器对照新版本。自建的 320 条事务包含 265 条可路由、55 条无解、8 条发生回溯。控制字、成功标志和累计回溯计数全部一致。累计搜索周期 75,759 → 77,019，增加 1,260 拍（1.66%）。这组数据只覆盖求解器。附件给出的测试向量未随文提供。
+- 缩比 PE 测试覆盖连续稀疏命令、单对满掩码直通、四模式切换、反压、标签回绕、回溯、空输入及溢出。以下 `medium-smoke` 为 **1 行 × 16 lane，fiberWidth=8，搜索并行度 4**，使用完整 1 MiB cache。每类 1 个样本，24 项矩阵校验全部通过。
+
+| A × B | DenseIp | TrIp | TrGt | TrGs |
+| --- | ---: | ---: | ---: | ---: |
+| HS × HS | 4267 | 1104 | 419 | 349 |
+| HS × MS | 4288 | 1125 | 461 | 349 |
+| HS × D | 4312 | 1149 | 524 | 349 |
+| MS × MS | 4698 | 2236 | 3402 | 1786 |
+| MS × D | 5139 | 3037 | 7336 | 1786 |
+| D × D | 5163 | 5691 | 25846 | 6720 |
+
+TrGT、TrGS 与 9.10 相同。缩比 DenseIp 每次可装两列满掩码 B，走多列求交和交换路径，因此也增加周期。完整 medium 的 fiberWidth 与 macLanes 均为 128，单对满掩码已用满一行。完整阵列周期需要独立测量。
+
+### 复现与综合
+
+本次在 `generated-unified-medium-folded/` 放置了独立部署文件。复用已核对哈希的 v0.103 外层调度和 cache RTL，替换为本次生成的 PE 定义及新版求解器。新旧 PE 端口声明逐字节相同，已核对 16 个实例的 1889 个命名端口，以及 32 个求解器和 fabric。原 `generated-unified-medium/` 留作基线。以下命令可从源码重新生成整个系统并单独综合新版。
+
+```bash
+scripts/check-folded-benes.sh
+sbt -batch 'testOnly trapezoid.FoldedDistributionSpec trapezoid.BenesDistributionFabricSpec trapezoid.MultiFiberIntersectionSpec' \
+  'testOnly trapezoid.TrapezoidPERowSpec -- -z "folded PE"'
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=medium-smoke --samples=1 --measurements=target/folded/smoke.csv'
+
+sbt -batch 'set Compile / run / javaOptions := Seq("-Xmx24G", "-XX:+UseG1GC")' \
+  'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=medium --distribution=benes --dsp=true --output=generated-unified-medium-folded'
+FPGA_TOP=UnifiedEndToEndSystem FPGA_SCALE=medium FPGA_CLOCK_NS=10 FPGA_ROUTE=1 \
+  FPGA_RTL_DIR=generated-unified-medium-folded FPGA_OUT=target/u250-folded \
+  vivado -mode batch -source scripts/synth-unified-fpga.tcl
+```
+
+目标为 100 MHz。候选路由总位宽下降 88.125%，首级搜索并行判断规模下降 75%。源值压紧、全局编号、动态列打包器和 MRN 仍在，流水寄存器会增加 FF。本机未运行 Vivado 综合、布局布线或完整 16×128 周期仿真，实际 LUT、FF、WNS 和整机周期待验证。
 
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 

@@ -50,8 +50,8 @@ class FoldedDistributionSpec extends AnyFunSuite {
     }
   }
 
-  test("128-lane folded MFIU scans valid A slots, holds routes and counts overflow") {
-    sim.compile(new MultiFiberIntersection(cfg)).doSim { dut =>
+  for (paired <- Seq(false, true)) test(s"128-lane folded MFIU holds routes and counts overflow (paired=$paired)") {
+    sim.compile(new MultiFiberIntersection(cfg.copy(pairScanMfiu = paired))).doSim { dut =>
       dut.clockDomain.forkStimulus(10)
       dut.io.run #= false
       dut.io.consume #= false
@@ -59,9 +59,11 @@ class FoldedDistributionSpec extends AnyFunSuite {
       val rng = new Random(76)
       val full = (BigInt(1) << 128) - 1
       def spread(i: Int) = (i & 7) | ((i & 24) << 2) | ((i & 96) >> 2)
-      for (t <- 0 until 64) {
+      for (t <- 0 until (if (paired) 400 else 64)) {
         val enabled = t % 16
-        def masks = Vector.fill(4)(if (t >= 48) full else BigInt(128,rng) & BigInt(128,rng))
+        def masks = Vector.fill(4)(if (t >= 48 && t < 64) full
+          else if (t >= 64) BigInt(128,rng) & BigInt(128,rng) & BigInt(128,rng) & BigInt(128,rng)
+          else BigInt(128,rng) & BigInt(128,rng))
         val a = masks.zipWithIndex.map { case (m,i) => if ((enabled & (1<<i)) != 0) m else BigInt(0) }
         val b = masks
         for (i <- 0 until 4) {
@@ -84,7 +86,9 @@ class FoldedDistributionSpec extends AnyFunSuite {
         val expected = for (i <- a.indices; j <- b.indices; k <- 0 until 128
           if a(i).testBit(k) && b(j).testBit(k)) yield (i,j,k)
         dut.io.run #= true
-        for (_ <- 0 until math.max(1, a.count(_ != 0))) {
+        val routeSteps = a.map(m => (b.count(n => (m & n) != 0) + 1) / 2).sum
+        val steps = if (!paired) math.max(1, a.count(_ != 0)) else Seq(1, routeSteps, as.keys.map(_._1).toSet.size, bs.keys.map(_._1).toSet.size).max
+        for (_ <- 0 until steps) {
           assert(!dut.io.complete.toBoolean)
           dut.clockDomain.waitSampling()
           sleep(1)
@@ -93,6 +97,9 @@ class FoldedDistributionSpec extends AnyFunSuite {
           assert(dut.io.complete.toBoolean)
           assert(dut.io.count.toInt == expected.length)
           assert(dut.io.overflow.toBoolean == (expected.length > 128))
+          def validMask(size: Int) = (0 until math.min(size,128)).foldLeft(BigInt(0))((m,i) => m.setBit(spread(i)))
+          assert(dut.io.aSourceValid.toBigInt == validMask(as.size))
+          assert(dut.io.bSourceValid.toBigInt == validMask(bs.size))
           for (lane <- 0 until 128) {
             val r = dut.io.routes(lane)
             assert(r.valid.toBoolean == (lane < expected.size))

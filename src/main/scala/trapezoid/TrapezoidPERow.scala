@@ -697,10 +697,16 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   val macStage = macInput.m2sPipe()
 
   // Stage 3: prepare source-ordered products and segment metadata for the MRN leaves.
-  val mac = macStage.payload
+  private val mrnCfg = if (cfg.pairReduceMrn) PairReduce.narrow(cfg) else cfg
+  val preparedMac = if (cfg.pairReduceMrn) {
+    val pre = new PairReduce(cfg)
+    pre.io.input << macStage
+    pre.io.output
+  } else macStage
+  val mac = preparedMac.payload
   val tripMode = mac.mode === TrapezoidDataflow.DenseIp ||
     mac.mode === TrapezoidDataflow.TrIp
-  val tripLeaves = (0 until cfg.macLanes).map { lane =>
+  val tripLeaves = (0 until mrnCfg.macLanes).map { lane =>
     val leaf = PERowReducedProduct(cfg)
     leaf.valid := mac.laneValid(lane)
     leaf.segmentStart := False
@@ -748,8 +754,8 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   // TrGT deliberately keeps the source-head order here.  Its spatial MRN
   // below performs the radix-K head selection and equal-coordinate coalesce;
   // there is no independent rank-sort network between MAC and MRN.
-  val orderedProducts = Vec(PERowReducedProduct(cfg), cfg.macLanes)
-  for (position <- 0 until cfg.macLanes) {
+  val orderedProducts = Vec(PERowReducedProduct(cfg), mrnCfg.macLanes)
+  for (position <- 0 until mrnCfg.macLanes) {
     val selected = if (position < cfg.cacheLineWords) {
       Mux(tripMode, tripLeaves(position),
         Mux(mac.mode === TrapezoidDataflow.TrGs,
@@ -775,8 +781,8 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
     orderedProducts(position).segmentStart := selected.valid && startsNewSegment
   }
 
-  val reductionInput = Stream(PERowReductionPayload(cfg))
-  reductionInput.valid := macStage.valid
+  val reductionInput = Stream(PERowReductionPayload(mrnCfg))
+  reductionInput.valid := preparedMac.valid
   reductionInput.payload.mode := mac.mode
   reductionInput.payload.mrnProfile := SpatialMrnProfile.fromDataflow(mac.mode)
   reductionInput.payload.endOfTile := mac.endOfTile
@@ -787,15 +793,20 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   reductionInput.payload.effectualMacs := Mux(tripMode,
     mac.effectualMacs, U(0))
   reductionInput.payload.lanes := orderedProducts
-  macStage.ready := reductionInput.ready
+  preparedMac.ready := reductionInput.ready
 
   // All modes use one physical augmented MRN.  The shared ingress selects a
   // mode policy: DenseIp/TrIP/TrGS enter directly, while TrGT performs its
   // radix-K source-head merge before entering the same tree.
-  val mrnTree = new DualModeRadixKMrnTree(cfg)
+  val mrnTree = new DualModeRadixKMrnTree(mrnCfg)
   mrnTree.io.input << reductionInput
-  mrnTree.io.program.valid := io.mrnProgram.valid
-  mrnTree.io.program.payload := io.mrnProgram.payload
+  if (cfg.pairReduceMrn) {
+    mrnTree.io.program.valid := False
+    mrnTree.io.program.payload := SpatialMrnControlWrite(mrnCfg).getZero
+  } else {
+    mrnTree.io.program.valid := io.mrnProgram.valid
+    mrnTree.io.program.payload := io.mrnProgram.payload
+  }
   for (port <- 0 until cfg.localBanks) {
     mrnTree.io.temporalInputs(port) << io.temporalMrnInputs(port)
     io.temporalMrnOutputs(port) << mrnTree.io.temporalOutputs(port)
@@ -804,10 +815,10 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
 
   // Final MRN stage: emit only segment tails and compact them to output lanes.
   val reduced = reductionStage.payload
-  val segmentEnd = Vec(Bool(), cfg.macLanes)
-  for (position <- 0 until cfg.macLanes) {
+  val segmentEnd = Vec(Bool(), mrnCfg.macLanes)
+  for (position <- 0 until mrnCfg.macLanes) {
     val current = reduced.lanes(position)
-    val nextDiffers = if (position == cfg.macLanes - 1) {
+    val nextDiffers = if (position == mrnCfg.macLanes - 1) {
       True
     } else {
       val next = reduced.lanes(position + 1)
@@ -817,7 +828,7 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   }
   // DenseIp deliberately carries zero-valued lanes.  Keep those lanes in the
   // reduction, but do not turn a zero sum into a sparse C entry.
-  val nonZeroSegmentEnd = (0 until cfg.macLanes).map { position =>
+  val nonZeroSegmentEnd = (0 until mrnCfg.macLanes).map { position =>
     segmentEnd(position) && reduced.lanes(position).value =/= 0
   }
   val segmentPrefix = prefixCount(nonZeroSegmentEnd)
@@ -837,7 +848,7 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
     nextResponse.results(out).endOfTile := reduced.endOfTile
     nextResponse.destinationBank(out) := 0
     nextResponse.destinationWordOffset(out) := 0
-    for (position <- 0 until cfg.macLanes) {
+    for (position <- 0 until mrnCfg.macLanes) {
       val outputIndex = segmentPrefix(position) - 1
       when(!reduced.overflow && nonZeroSegmentEnd(position) &&
           outputIndex === out) {

@@ -23,10 +23,12 @@ class UnifiedMediumConfigSpec extends AnyFunSuite {
     assertThrows[IllegalArgumentException](UnifiedEndToEndRtlConfig("medium", true, true, Some(0)))
     val c = system.core
     assert(c.foldMfiu && c.pipelineBenes && c.benesSearchParallelism == 32)
+    assert(c.pairScanMfiu && c.pairReduceMrn)
     for (base <- Seq(UnifiedEndToEndRtlConfig("small", true, true).core,
       UnifiedEndToEndRtlConfig("medium", true, false).core,
       TrapezoidDatapathConfig("medium", true, true).core)) {
       assert(!base.foldMfiu && !base.pipelineBenes && base.benesSearchParallelism == 0)
+      assert(!base.pairScanMfiu && !base.pairReduceMrn)
     }
     assertThrows[IllegalArgumentException](c.copy(benesSearchParallelism = 31))
     assert(c.peRows == 16 && c.macLanes == 128 && c.fiberWidth == 128)

@@ -153,6 +153,97 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
     val overflow = out Bool()
   }
 
+  if (cfg.pairScanMfiu) buildPaired() else new Original
+
+  private def buildPaired(): Unit = {
+    val scan = new PairScan
+    scan.io.run := io.run
+    scan.io.consume := io.consume
+    io.complete := scan.io.complete
+    val a = Vec(io.aMask.indices.map(i => io.aMask(i) & B(128 bits, default -> io.aValid(i))))
+    val b = Vec(io.bMask.indices.map(i => io.bMask(i) & B(128 bits, default -> io.bValid(i))))
+    scan.io.a := a
+    scan.io.b := b
+    val unionA = a.reduce(_ | _)
+    val unionB = b.reduce(_ | _)
+    val partA = Vec(a.map(_ & unionB))
+    val partB = Vec(b.map(_ & unionA))
+
+    // Clipping affects writes only. The full pair count below drives retry.
+    def clip(n: UInt): UInt = Mux(n >= 128, U(128, 8 bits), n.resize(8))
+    def sources(sel: Bits, masks: Vec[Bits], participating: Vec[Bits],
+                values: Vec[Vec[SInt]], valid: Bits, output: Vec[SInt]): Unit = {
+      val cursor = Reg(UInt(8 bits)) init 0
+      val activity = new RankPack(1)
+      activity.io.base := 0
+      // MuxOH has no zero-select guarantee when this cursor finishes first.
+      activity.io.valid := Mux(sel.orR, MuxOH(sel, masks), B(0, 128 bits))
+      activity.io.data := MuxOH(sel, participating)
+      val source = new RankPack(cfg.dataWidth)
+      source.io.base := cursor
+      source.io.valid := activity.io.write & activity.io.packedData
+      source.io.data := MuxOH(sel, values.map(_.asBits))
+      val words = source.io.packedData.subdivideIn(cfg.dataWidth bits)
+      val stored = Vec.fill(128)(Reg(SInt(cfg.dataWidth bits)))
+      when(scan.io.step) { cursor := clip(cursor +^ source.io.count) }
+      when(io.consume) { cursor := 0 }
+      for (i <- 0 until 128) {
+        when(scan.io.step && source.io.write(i)) { stored(i) := words(i).asSInt }
+        val index = compactedSourceIndex(i)
+        valid(i) := cursor > index
+        output(i) := Mux(valid(i), stored(index), S(0, cfg.dataWidth bits))
+      }
+    }
+    sources(scan.io.sourceA, a, partA, io.aValues, io.aSourceValid, io.aSources)
+    sources(scan.io.sourceB, b, partB, io.bValues, io.bSourceValid, io.bSources)
+
+    // Route and source cursors need not point at the same fiber. Compute
+    // absolute source ranks from all participating masks, modulo 128 as in
+    // the wide MFIU (indices beyond 127 only occur on discarded overflow).
+    def offsets(part: Vec[Bits]) = part.take(3).scanLeft(U(0, 7 bits)) {
+      (base, mask) => base + CountOne(mask).resize(7)
+    }
+    val bBases = offsets(partB)
+    val aSel = scan.io.routeA
+    val aMask = MuxOH(aSel, partA)
+    val aRanks = RankPrefix(aMask, MuxOH(aSel, offsets(partA)))
+    val wordWidth = 2 * (cfg.fiberIndexWidth + cfg.macLaneIndexWidth)
+    def packRoutes(bSel: Bits, base: UInt): RankPack = {
+      val bMask = MuxOH(bSel, partB)
+      val bRanks = RankPrefix(bMask, MuxOH(bSel, bBases))
+      val pair = OHToUInt(aSel).asBits ## OHToUInt(bSel).asBits
+      val pack = new RankPack(wordWidth)
+      pack.io.valid := Mux(bSel.orR, aMask & bMask, B(0, 128 bits))
+      pack.io.base := base
+      pack.io.data := Vector.tabulate(128)(k =>
+        pair ## aRanks(k).asBits ## bRanks(k).asBits).asBits
+      pack
+    }
+    val count = Reg(UInt(cfg.matchCountWidth bits)) init 0
+    val first = packRoutes(scan.io.firstB, clip(count))
+    val afterFirst = count + first.io.count.resize(cfg.matchCountWidth)
+    val second = packRoutes(scan.io.secondB, clip(afterFirst))
+    when(scan.io.step) { count := afterFirst + second.io.count.resize(cfg.matchCountWidth) }
+    when(io.consume) { count := 0 }
+    io.count := count
+    io.overflow := count > cfg.macLanes
+    val firstWords = first.io.packedData.subdivideIn(wordWidth bits)
+    val secondWords = second.io.packedData.subdivideIn(wordWidth bits)
+    for (i <- 0 until 128) {
+      val word = Reg(Bits(wordWidth bits))
+      when(scan.io.step && (first.io.write(i) || second.io.write(i))) {
+        word := Mux(first.io.write(i), firstWords(i), secondWords(i))
+      }
+      val route = io.routes(i)
+      route.valid := count > i
+      route.aFiber := word(17 downto 16).asUInt
+      route.bFiber := word(15 downto 14).asUInt
+      route.aSourceIndex := spreadSourceIndex(word(13 downto 7).asUInt)
+      route.bSourceIndex := spreadSourceIndex(word(6 downto 0).asUInt)
+    }
+  }
+
+  private class Original extends Area {
   // The FIFO head remains stable until consume. Scan only live A fibers
   // in ascending order. An empty command completes in one step.
   private val scan = if (folded) new Area {
@@ -377,6 +468,7 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
     io.routes(lane).bSourceIndex := spreadSourceIndex(route(
       routeBSourceOffset + cfg.macLaneIndexWidth - 1 downto
         routeBSourceOffset).asUInt)
+  }
   }
 }
 

@@ -1430,6 +1430,62 @@ FPGA_TOP=UnifiedEndToEndSystem FPGA_SCALE=medium FPGA_CLOCK_NS=10 FPGA_ROUTE=1 \
 
 目标为 100 MHz。候选路由总位宽下降 88.125%，首级搜索并行判断规模下降 75%。源值压紧、全局编号、动态列打包器和 MRN 仍在，流水寄存器会增加 FF。本机未运行 Vivado 综合、布局布线或完整 16×128 周期仿真，实际 LUT、FF、WNS 和整机周期待验证。
 
+## 9.12 Unified medium 的双 B 扫描与分组预归约（2026-12-22）
+
+基于 v0.104（`74bcb42`）。`UnifiedEndToEndRtlConfig` 在 medium + Beneš 时开启 `pairScanMfiu` 和 `pairReduceMrn`。保留 16 个 PE Row、每行 128 路 INT8 乘法、四模式调度、在线 Beneš 和 100 MHz 目标。small、paper、Crossbar、外部调度 datapath 和缩比 `medium-smoke` 均不启用这两项。9.11 的周期表只描述之前的缩比测试。复现 9.11 的原始 medium 硬件需要使用 `74bcb42`。
+
+### MFIU 的扫描拍数
+
+[PairScan](src/main/scala/trapezoid/PairScan.scala) 根据掩码交集生成 4×4 位有效表。每拍选最小未完成的 A 和该行前两个有交集的 B，按 A、B、K 升序追加路由。A 和 B 源数据各自按 fiber 顺序每拍准备一条，独立推进。三条通路全部完成后，结果保持到命令被消费。
+
+令 `nᵢ` 为第 i 个 A 有交集的 B 数，`A活跃数` 和 `B活跃数` 为至少参与一次匹配的 fiber 数。连续运行时，单条非旁路命令的扫描拍数为
+
+```text
+max(1, Σᵢ ceil(nᵢ / 2), A活跃数, B活跃数)
+```
+
+例如一条 A 与四条 B 相交，路由需要 2 拍，B 源准备需要 4 拍，总共扫描 4 拍。四条 A 与四条 B 全相交需要 8 拍。全空命令用 1 拍完成，单对满掩码 DenseIp 沿用直通路径。上述拍数不含 Beneš 控制求解、等待、重试或后续流水。
+
+[MultiFiberIntersection](src/main/scala/trapezoid/MultiFiberIntersection.scala) 用两个 128 路 [RankPack](src/main/scala/trapezoid/RankPack.scala) 压紧 256 个路由候选。A/B 各复用一套 activity 和源值压缩器。RankPack 用排他前缀和与七层组合开关保持顺序。写入截到 128 项，匹配总数保留 12 位，最大为 2,048。路由源编号由整条命令的参与掩码计算，保留原有 `spreadSourceIndex` 映射和 overflow 重试接口。
+
+### MAC 到 MRN 输出
+
+| 流水级 | DenseIp / TrIP | TrGT / TrGS |
+| --- | --- | --- |
+| 1 | 8 组各 16 项，按 4 位 A/B 槽号做分段前缀和 | 同步寄存有效位、坐标和乘积 |
+| 2 | 合并跨组连续段，只修正延续到本组的首段 | 同步传递 |
+| 3 | 压紧最多 16 个段尾，将和符号扩展到 32 位 | 同步传递 |
+| 4–7 | 由槽号恢复坐标和写地址，进入 16 路共享树 | TrGT 保留四个 head 的 radix-K 合并，TrGS 保留 16 路顺序检查，使用同一棵树 |
+
+[PairReduce](src/main/scala/trapezoid/PairReduce.scala) 依赖 IP 有效 lane 连续且 Pair ID 单调。每条命令最多相加 128 个 INT8 乘积，最大正和为 `128 × 128 × 128 = 2,097,152`，预归约使用 23 位有符号数。坐标仍为 16 位，四个 temporal 端口及跨命令累加保持 32 位。[TrapezoidPERow](src/main/scala/trapezoid/TrapezoidPERow.scala) 只实例化一棵四级 16 路通用树。首条无停顿命令的 `macCycles` 与 `mrnCycles` 首次递增相隔 7 拍。扫描负载、temporal 争用和背压仍会改变整条命令的延迟。
+
+### 本地验证和部署
+
+| 验证项 | 实际覆盖 | 结果 |
+| --- | --- | --- |
+| RankPack | 512 组，含满掩码、非零基址和越界裁剪 | 通过 |
+| 128 路 MFIU | 新版 400 条、旧版 64 条，检查扫描拍数、路由、源值、保持及溢出 | 通过 |
+| PairReduce | 600 条，含跨 8 组长段、16 个 Pair ID、正负极值和随机停顿 | 通过 |
+| 完整 128 路单 PE | 40 条四模式混合命令，含反压、空命令、溢出、逆序报错、目的地址和四个 temporal 端口 | 通过 |
+| 部署 RTL | 单 PE Verilator lint，16 行实例和每行 1,889 个端口检查 | 通过 |
+
+本地 `generated-unified-medium-p12/` 使用已校验 SHA-256 的 v0.104 外层 RTL，替换为重新生成且端口声明一致的 PE。综合输入为 `UnifiedEndToEndSystem.v`、`TrapezoidSram.v`、`TrapezoidBenesRouteControl.sv`。顶层文件已包含 PE 定义，避免再次读入 `pe-kernel/`。每行 128 条乘法带 DSP 映射属性。尚未运行完整 16 行端到端仿真、Vivado 综合、布局布线或上板。MFIU 的 20,000 LUT 和 100 MHz 均为目标，需用同一器件及约束验证，尤其关注源值两级压缩串接和组内前缀加法的时序。
+
+以下命令可运行回归、从源码重新生成整机并在安装 Vivado 的环境中综合。
+
+```bash
+sbt -batch 'testOnly trapezoid.PairPipelineSpec trapezoid.FoldedDistributionSpec' \
+  'testOnly trapezoid.UnifiedMediumConfigSpec -- -z "full-width PE elaborates" -z "capacity"' \
+  'testOnly trapezoid.TrapezoidPERowSpec -- -z "medium paired" -z "folded PE"'
+
+sbt -batch 'set Compile / run / javaOptions := Seq("-Xmx24G", "-XX:+UseG1GC")' \
+  'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=medium --distribution=benes --dsp=true --output=generated-unified-medium-p12'
+
+FPGA_TOP=UnifiedEndToEndSystem FPGA_SCALE=medium FPGA_CLOCK_NS=10 FPGA_ROUTE=1 \
+  FPGA_RTL_DIR=generated-unified-medium-p12 FPGA_OUT=target/u250-p12 \
+  vivado -mode batch -source scripts/synth-unified-fpga.tcl
+```
+
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 
 按优先级建议：

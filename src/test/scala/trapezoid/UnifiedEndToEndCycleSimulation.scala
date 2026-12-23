@@ -73,6 +73,7 @@ object EndToEndCycleSimulation extends App {
       useBenesDistribution = distribution == "benes", outstanding = outstanding)) else None
   private val baseCfg = if (mediumScale) mediumSystem.get.core
     else if (mediumSmoke) mediumSystem.get.core.copy(peRows = 1, macLanes = 16, fiberWidth = 8,
+      pairScanMfiu = false, pairReduceMrn = false,
       benesSearchParallelism = if (distribution == "benes") 4 else 0)
     else if (paperScale) TrapezoidConfig.paper
     else if (scaledPaperWorkload) TrapezoidConfig.paper.copy(peRows = 1)

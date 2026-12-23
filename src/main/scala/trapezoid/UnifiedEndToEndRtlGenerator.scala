@@ -49,6 +49,7 @@ object UnifiedEndToEndRtlConfig {
     val cfg = sizedCore.copy(preferDspMultipliers = preferDspMultipliers,
       useBenesDistribution = useBenesDistribution,
       foldMfiu = folded, pipelineBenes = folded,
+      pairScanMfiu = folded, pairReduceMrn = folded,
       benesSearchParallelism = if (folded) 32 else 0)
     val paperScale = scale == "paper"
     val scaledPaper = scale == "scaled-paper"

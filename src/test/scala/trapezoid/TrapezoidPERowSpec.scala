@@ -326,6 +326,116 @@ class TrapezoidPERowSpec extends AnyFunSuite {
     }
   }
 
+  if (useBenesDistribution) test("medium paired PE shares the narrow tree across all modes and temporal ports") {
+    val c = UnifiedEndToEndRtlConfig("medium").core
+    simConfig.compile(new TrapezoidPERow(c)).doSim { dut =>
+      dut.clockDomain.forkStimulus(10)
+      clearInputs(dut, c)
+      val cmd = dut.io.command.payload
+      val rng = new scala.util.Random(104)
+      val full = (BigInt(1) << 128) - 1
+      val part = (BigInt(1) << 32) - 1
+      import TrapezoidDataflow._
+      val modes = Vector.fill(5)(Vector(DenseIp, TrIp, TrGt, TrGs, TrIp, TrIp, TrGs, DenseIp)).flatten
+      var sent, received, cycle = 0
+      var blocked = false
+      var driven = -1
+      var firstMac, firstMrn = -1
+      while (received < modes.size && cycle < 8000) {
+        dut.io.response.ready #= (cycle > 150 && rng.nextBoolean())
+        dut.io.command.valid #= sent < modes.size
+        if (sent < modes.size && driven != sent) {
+          driven = sent
+          val mode = modes(sent)
+          val slot = sent % 8
+          cmd.mode #= mode
+          cmd.responseTag #= sent % 16
+          cmd.endOfTile #= (sent % 3 == 0)
+          // A single high-numbered slot and four disjoint B fibers.
+          // Slot 4 overflows, slot 5 is empty, slot 6 violates TrGS order.
+          for (i <- 0 until 4) {
+            val a = cmd.trip.a(i)
+            val b = cmd.trip.b(i)
+            a.valid #= (i == 3 || slot == 4)
+            a.mask #= full
+            a.tag #= 500 + sent
+            b.valid #= (mode != DenseIp || i == 2)
+            b.tag #= 900 + i
+            b.mask #= (if (slot == 5) BigInt(0) else if (slot == 1) part << (32*i) else full)
+            for (k <- 0 until 128) {
+              a.values(k) #= (if (mode == DenseIp) -128 else sent+1)
+              b.values(k) #= (if (mode == DenseIp) -128 else -(i+1))
+            }
+            val ga = cmd.gustavson.a(i*32)
+            ga.valid #= true
+            ga.row #= 500 + sent
+            ga.value #= sent + 1
+          }
+          for (i <- 0 until 16) {
+            val b = cmd.gustavson.b(i)
+            b.valid #= (mode == TrGs || i < 4)
+            b.aIndex #= (if (mode == TrGt && i < 4) 32*i else 0)
+            b.column #= 900 + (if (mode == TrGt) (3-i%4)/2 else if (slot == 6) 15-i else i)
+            b.value #= -2
+          }
+        }
+        sleep(1)
+        // Observe the first item before any downstream queue fills.
+        if (firstMac < 0 && dut.io.macCycles.toLong != 0) firstMac = cycle
+        if (firstMrn < 0 && dut.io.mrnCycles.toLong != 0) firstMrn = cycle
+        if (sent < modes.size) {
+          if (dut.io.command.ready.toBoolean) sent += 1 else blocked = true
+        }
+        if (dut.io.response.valid.toBoolean) {
+          val r = dut.io.response.payload
+          val slot = received % 8
+          val mode = modes(received)
+          val n = Vector(1,4,2,16,0,0,0,1)(slot)
+          assert(r.mode.toEnum == mode && r.responseTag.toInt == received % 16)
+          assert(r.overflow.toBoolean == (slot == 4 || slot == 6), s"overflow at $received")
+          assert(r.count.toInt == n, s"count at $received")
+          if (slot == 4) assert(r.effectualMacs.toInt == 2048)
+          for (i <- 0 until 16) {
+            val result = r.results(i)
+            assert(result.valid.toBoolean == (i < n))
+            if (i < n) {
+              assert(result.row.toInt == 500 + received)
+              assert(result.column.toInt == 900 + (if (mode == DenseIp) 2 else i))
+              val expected = if (mode == DenseIp) 2097152 else if (mode == TrIp) -32*(received+1)*(i+1)
+                else if (mode == TrGt) -4*(received+1) else -2*(received+1)
+              assert(result.value.toLong == expected, s"value at $received lane $i")
+              assert(result.endOfTile.toBoolean == (received % 3 == 0))
+              if (mode == TrIp) {
+                assert(r.destinationBank(i).toInt == 3 && r.destinationWordOffset(i).toInt == i)
+              }
+            }
+          }
+          if (dut.io.response.ready.toBoolean) received += 1
+        }
+        dut.clockDomain.waitSampling()
+        cycle += 1
+      }
+      assert(blocked && received == modes.size)
+      assert(firstMac >= 0 && firstMrn - firstMac == 7, s"MAC $firstMac, MRN $firstMrn")
+      for (i <- 0 until 4) {
+        val req = dut.io.temporalMrnInputs(i)
+        req.valid #= true
+        req.payload.left.valid #= true
+        req.payload.left.value #= 100000000 + i
+        req.payload.right.valid #= true
+        req.payload.right.value #= -2
+      }
+      sleep(1)
+      for (i <- 0 until 4) assert(dut.io.temporalMrnInputs(i).ready.toBoolean)
+      dut.clockDomain.waitSampling()
+      sleep(1)
+      for (i <- 0 until 4) {
+        val r = dut.io.temporalMrnOutputs(i)
+        assert(r.valid.toBoolean && r.payload.first.value.toLong == 99999998 + i)
+      }
+    }
+  }
+
   test("backtracking TrIP commands retain operands and tags under response backpressure") {
     checkBackpressure(cfg.copy(fiberWidth = 8, maxFibers = 4, macLanes = 16, outputLanes = 16))
   }

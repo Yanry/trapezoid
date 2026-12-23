@@ -34,9 +34,16 @@ case class TrapezoidConfig(
     localRamStyle: String = "auto",
     foldMfiu: Boolean = false,
     pipelineBenes: Boolean = false,
-    benesSearchParallelism: Int = 0
+    benesSearchParallelism: Int = 0,
+    pairScanMfiu: Boolean = false,
+    pairReduceMrn: Boolean = false
 ) {
   require(dataWidth > 0)
+  require(!pairScanMfiu || (foldMfiu && maxFibers == 4 && macLanes == 128 && fiberWidth == 128),
+    "pair scan requires the folded 4x4, K=128, 128-lane MFIU")
+  require(!pairReduceMrn || (maxFibers == 4 && macLanes == 128 && dataWidth == 8 &&
+    accumulatorWidth == 32 && cacheLineWords == 16 && outputLanes == 16 && !programmableMrn),
+    "pair reduction requires the static medium INT8 MRN")
   require(benesSearchParallelism == 0 ||
     (benesSearchParallelism > 0 && macLanes % benesSearchParallelism == 0),
     "Benes search parallelism must be zero or a positive divisor of macLanes")

@@ -225,11 +225,22 @@ class CachedTrGtPingPongSpec extends AnyFunSuite {
   }
 
   test("TrGT keeps independent cursors for sixteen dense B streams") {
+    checkStreams(localDepth = 32, sources = 0 until 16, groups = 16, columnsPerSource = 16,
+      columnStride = 0)
+  }
+
+  test("TrGT skips a full source FIFO and resumes it without losing or replaying elements") {
+    checkStreams(localDepth = 16, sources = 8 until 10, groups = 1, columnsPerSource = 8,
+      columnStride = 8, blockedSource = Some(9))
+  }
+
+  private def checkStreams(localDepth: Int, sources: Range, groups: Int,
+      columnsPerSource: Int, columnStride: Int, blockedSource: Option[Int] = None): Unit = {
     val denseCfg = TrapezoidConfig(
       dataWidth = 8, accumulatorWidth = 32, coordinateWidth = 8,
       fiberWidth = 8, maxFibers = 2, macLanes = 16,
       cacheLineWords = 4, outputLanes = 4, peRows = 1,
-      localDepthPerBank = 32)
+      localDepthPerBank = localDepth)
     val denseTileCfg = TrIpTileConfig(denseCfg, maxColumns = 16,
       maxRowsOverride = 2)
     val denseMatrixCfg = TrIpMatrixConfig(denseTileCfg,
@@ -246,15 +257,23 @@ class CachedTrGtPingPongSpec extends AnyFunSuite {
       denseMatrixCfg, denseGustCfg,
       CacheClusterConfig(denseCacheCfg, clusterCount = 4),
       maxCResults = 256)
-    val linesPerSource = 4
+    val linesPerSource = columnsPerSource / denseGustCfg.elementsPerLine
     val baseAddress = 256
+    def firstColumn(source: Int): Int = (source - sources.start) * columnStride
+    val expected = for {
+      group <- 0 until groups
+      column <- 0 until denseMatrixCfg.maxMatrixColumns
+      contributors = sources.filter(source => column >= firstColumn(source) &&
+        column < firstColumn(source) + columnsPerSource)
+      if contributors.nonEmpty
+    } yield (group, column, contributors.map(_ + 1L).sum)
     val lineImage = (for {
-      source <- 0 until denseCfg.macLanes
+      source <- sources
       line <- 0 until linesPerSource
     } yield {
       val data = (0 until denseGustCfg.elementsPerLine).foldLeft(BigInt(0)) {
         case (bits, element) =>
-          val column = line * denseGustCfg.elementsPerLine + element
+          val column = firstColumn(source) + line * denseGustCfg.elementsPerLine + element
           val offset = element * denseGustCfg.elementWidth
           bits | (BigInt(1) << offset) | (BigInt(1) << (offset + 1)) |
             (BigInt(column) << (offset + 1 + denseCfg.dataWidth))
@@ -270,12 +289,14 @@ class CachedTrGtPingPongSpec extends AnyFunSuite {
       dut.adapter.io.schedulerALoad.payload.element.row.simPublic()
       dut.adapter.io.schedulerStart.valid.simPublic()
       dut.adapter.io.schedulerStart.ready.simPublic()
+      dut.adapter.selectedElementValid.simPublic()
       dut.adapter.aValid(0).foreach(_.simPublic())
       dut.adapter.aValid(1).foreach(_.simPublic())
       for (subrow <- 0 until denseCfg.localBanks) {
         dut.adapter.io.schedulerBPush(subrow).valid.simPublic()
         dut.adapter.io.schedulerBPush(subrow).ready.simPublic()
         dut.adapter.io.schedulerBPush(subrow).payload.aIndex.simPublic()
+        dut.adapter.io.schedulerBPush(subrow).payload.column.simPublic()
       }
       dut
     }.doSim { dut =>
@@ -328,11 +349,11 @@ class CachedTrGtPingPongSpec extends AnyFunSuite {
       var producerDone = false
       var submitted = 0
       fork {
-        for (group <- 0 until 16; source <- 0 until denseCfg.macLanes) {
+        for (group <- 0 until groups; source <- sources) {
             dut.io.rowCommand.payload.mode #= TrapezoidDataflow.TrGt
             dut.io.rowCommand.payload.endOfTile #=
-              source == denseCfg.macLanes - 1
-            dut.io.rowCommand.payload.aRowLength #= denseCfg.macLanes
+              source == sources.last
+            dut.io.rowCommand.payload.aRowLength #= sources.size
             dut.io.rowCommand.payload.aIndex #= source
             dut.io.rowCommand.payload.a.valid #= true
             dut.io.rowCommand.payload.a.row #= group
@@ -354,9 +375,11 @@ class CachedTrGtPingPongSpec extends AnyFunSuite {
         producerDone = true
       }
       var timeout = 0
-      while ((!producerDone || observed.size < 16 * 16 ||
+      val timeoutLimit = groups * 6250
+      var sawFullSource = false
+      while ((!producerDone || observed.size < expected.size ||
           !dut.io.done.toBoolean || dut.io.busy.toBoolean) &&
-          timeout < 100000) {
+          timeout < timeoutLimit) {
         val currentReady = dut.io.groupReady.toBigInt
         if (currentReady != previousReady) {
           readyMasks += ((submitted,
@@ -373,12 +396,24 @@ class CachedTrGtPingPongSpec extends AnyFunSuite {
             dut.adapter.io.schedulerStart.ready.toBoolean) {
           executingRow += 1
         }
+        blockedSource.foreach { source =>
+          val probe = dut.adapter.io.schedulerBPush(source / denseCfg.macLanesPerSubrow)
+          if (dut.io.phase.toInt == CachedTrGtState.RequestLine.position &&
+              dut.adapter.selectedElementValid.toBoolean && probe.payload.aIndex.toInt == source &&
+              !probe.ready.toBoolean) {
+            assert(!probe.valid.toBoolean)
+            sawFullSource = true
+          }
+        }
         for (subrow <- 0 until denseCfg.localBanks) {
           val stream = dut.adapter.io.schedulerBPush(subrow)
           if (stream.valid.toBoolean && stream.ready.toBoolean) {
             val counts = bPushes.getOrElseUpdate(executingRow,
               Array.fill(denseCfg.macLanes)(0))
-            counts(stream.payload.aIndex.toInt) += 1
+            val source = stream.payload.aIndex.toInt
+            assert(sources.contains(source))
+            assert(stream.payload.column.toInt == firstColumn(source) + counts(source))
+            counts(source) += 1
           }
         }
         if (dut.io.result.valid.toBoolean && dut.io.result.ready.toBoolean) {
@@ -389,25 +424,23 @@ class CachedTrGtPingPongSpec extends AnyFunSuite {
         dut.clockDomain.waitSampling()
         timeout += 1
       }
-      assert(timeout < 100000,
+      assert(timeout < timeoutLimit,
         s"submitted=$submitted observed=${observed.size} " +
           s"phase=${dut.io.phase.toInt} ready=0x${dut.io.groupReady.toBigInt.toString(16)} " +
           s"aLoad=0x${dut.io.aLoadComplete.toBigInt.toString(16)} " +
           s"prefetch=0x${dut.io.prefetchActive.toBigInt.toString(16)} " +
           s"busy=${dut.io.busy.toBoolean} done=${dut.io.done.toBoolean} " +
           s"occupancy=${dut.io.occupancy.toInt}")
-      assert((0 until 16).forall(row =>
-        aLoads.getOrElse(row, mutable.Set.empty).size == denseCfg.macLanes),
+      assert((0 until groups).forall(row =>
+        aLoads.getOrElse(row, mutable.Set.empty) == sources.toSet),
         s"aLoads=${aLoads.toSeq.sortBy(_._1).mkString(",")} " +
           s"readyMasks=${readyMasks.mkString(";")}")
-      assert((0 until 16).forall(row =>
-        bPushes.get(row).exists(_.forall(_ == 16))),
+      assert((0 until groups).forall(row =>
+        bPushes.get(row).exists(counts => sources.forall(counts(_) == columnsPerSource))),
         s"bPushes=${bPushes.toSeq.sortBy(_._1).map { case (row, counts) =>
           s"$row:${counts.mkString(",")}" }.mkString(";")}")
-      assert(observed == (for {
-        group <- 0 until 16
-        column <- 0 until 16
-      } yield (group, column, 136L)))
+      assert(blockedSource.isEmpty || sawFullSource, "the full FIFO was never probed")
+      assert(observed == expected)
     }
   }
 }

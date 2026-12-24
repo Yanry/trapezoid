@@ -844,12 +844,15 @@ class CachedTrGtSubrowAdapter(
 
   val currentSubrow = UInt(subrowIndexWidth bits)
   currentSubrow := (currentIndex / cfg.macLanesPerSubrow).resized
-  when(state === CachedTrGtState.EmitLine && selectedElementValid) {
-    for (subrow <- 0 until cfg.localBanks) {
-      when(currentSubrow === subrow) {
+  val targetHasSpace = schedulerBPush(currentSubrow).ready
+  for (subrow <- 0 until cfg.localBanks) {
+    when(currentSubrow === subrow) {
+      when(state === CachedTrGtState.RequestLine || state === CachedTrGtState.EmitLine) {
+        schedulerBPush(subrow).payload.aIndex := currentIndex.resized
+      }
+      when(state === CachedTrGtState.EmitLine && selectedElementValid) {
         schedulerBPush(subrow).valid := True
         schedulerBPush(subrow).payload.valid := True
-        schedulerBPush(subrow).payload.aIndex := currentIndex.resized
         schedulerBPush(subrow).payload.k := selectedElement.k
         schedulerBPush(subrow).payload.column := selectedElement.column
         schedulerBPush(subrow).payload.value := selectedElement.value
@@ -1091,7 +1094,12 @@ class CachedTrGtSubrowAdapter(
   }
   when(state === CachedTrGtState.RequestLine &&
       currentLineDataReady) {
-    state := CachedTrGtState.EmitLine
+    when(schedulerStarted && selectedElementValid && !targetHasSpace) {
+      currentIndex := (currentIndex + 1).resized
+      state := CachedTrGtState.FindA
+    } otherwise {
+      state := CachedTrGtState.EmitLine
+    }
   }
 
   val laterElement = Bool()

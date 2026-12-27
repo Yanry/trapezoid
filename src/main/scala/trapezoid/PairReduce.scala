@@ -7,7 +7,7 @@ object PairReduce {
   def narrow(cfg: TrapezoidConfig): TrapezoidConfig =
     cfg.copy(macLanes = 16, pipelineBenes = false, benesSearchParallelism = 0,
       foldMfiu = false, pairScanMfiu = false, pairReduceMrn = false,
-      lutMultipliersPerRow = 0)
+      packMatchedOperands = false, lutMultipliersPerRow = 0)
 }
 
 /** Three elastic stages before the 16-lane shared tree. IP MACs form a

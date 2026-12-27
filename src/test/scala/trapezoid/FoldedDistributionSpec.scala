@@ -50,8 +50,9 @@ class FoldedDistributionSpec extends AnyFunSuite {
     }
   }
 
-  for (paired <- Seq(false, true)) test(s"128-lane folded MFIU holds routes and counts overflow (paired=$paired)") {
-    sim.compile(new MultiFiberIntersection(cfg.copy(pairScanMfiu = paired))).doSim { dut =>
+  for ((paired, matched) <- Seq(false -> false, true -> false, true -> true))
+    test(s"128-lane folded MFIU holds routes and counts overflow (paired=$paired, matched=$matched)") {
+    sim.compile(new MultiFiberIntersection(cfg.copy(pairScanMfiu = paired, packMatchedOperands = matched))).doSim { dut =>
       dut.clockDomain.forkStimulus(10)
       dut.io.run #= false
       dut.io.consume #= false
@@ -59,21 +60,24 @@ class FoldedDistributionSpec extends AnyFunSuite {
       val rng = new Random(76)
       val full = (BigInt(1) << 128) - 1
       def spread(i: Int) = (i & 7) | ((i & 24) << 2) | ((i & 96) >> 2)
+      def value(fiber: Int, index: Int) = ((31 * fiber + 17 * index) & 255) - 128
       for (t <- 0 until (if (paired) 400 else 64)) {
         val enabled = t % 16
         def masks = Vector.fill(4)(if (t >= 48 && t < 64) full
           else if (t >= 64) BigInt(128,rng) & BigInt(128,rng) & BigInt(128,rng) & BigInt(128,rng)
           else BigInt(128,rng) & BigInt(128,rng))
         val a = masks.zipWithIndex.map { case (m,i) => if ((enabled & (1<<i)) != 0) m else BigInt(0) }
-        val b = masks
+        val b = masks.zipWithIndex.map { case (mask, index) =>
+          if (matched && t % 7 == 0 && index == 1) BigInt(0) else mask
+        }
         for (i <- 0 until 4) {
           dut.io.aValid(i) #= a(i).signum != 0
           dut.io.aMask(i) #= (if (a(i) == 0) full else a(i))
-          dut.io.bValid(i) #= true
-          dut.io.bMask(i) #= b(i)
+          dut.io.bValid(i) #= b(i).signum != 0
+          dut.io.bMask(i) #= (if (b(i) == 0) full else b(i))
           for (k <- 0 until 128) {
-            dut.io.aValues(i)(k) #= k
-            dut.io.bValues(i)(k) #= -k
+            dut.io.aValues(i)(k) #= value(i, k)
+            dut.io.bValues(i)(k) #= value(i + 4, k)
           }
         }
         def sources(ms: Vector[BigInt], others: Vector[BigInt]) = {
@@ -87,8 +91,18 @@ class FoldedDistributionSpec extends AnyFunSuite {
           if a(i).testBit(k) && b(j).testBit(k)) yield (i,j,k)
         dut.io.run #= true
         val routeSteps = a.map(m => (b.count(n => (m & n) != 0) + 1) / 2).sum
-        val steps = if (!paired) math.max(1, a.count(_ != 0)) else Seq(1, routeSteps, as.keys.map(_._1).toSet.size, bs.keys.map(_._1).toSet.size).max
-        for (_ <- 0 until steps) {
+        val steps = if (matched) math.max(1, expected.map(entry => (entry._1, entry._2)).distinct.size)
+          else if (!paired) math.max(1, a.count(_ != 0))
+          else Seq(1, routeSteps, as.keys.map(_._1).toSet.size, bs.keys.map(_._1).toSet.size).max
+        for (step <- 0 until steps) {
+          if (matched && step == 1) {
+            val count = dut.io.count.toInt
+            dut.io.run #= false
+            dut.clockDomain.waitSampling(2)
+            sleep(1)
+            assert(dut.io.count.toInt == count)
+            dut.io.run #= true
+          }
           assert(!dut.io.complete.toBoolean)
           dut.clockDomain.waitSampling()
           sleep(1)
@@ -98,20 +112,20 @@ class FoldedDistributionSpec extends AnyFunSuite {
           assert(dut.io.count.toInt == expected.length)
           assert(dut.io.overflow.toBoolean == (expected.length > 128))
           def validMask(size: Int) = (0 until math.min(size,128)).foldLeft(BigInt(0))((m,i) => m.setBit(spread(i)))
-          assert(dut.io.aSourceValid.toBigInt == validMask(as.size))
-          assert(dut.io.bSourceValid.toBigInt == validMask(bs.size))
+          assert(dut.io.aSourceValid.toBigInt == validMask(if (matched) expected.size else as.size))
+          assert(dut.io.bSourceValid.toBigInt == validMask(if (matched) expected.size else bs.size))
           for (lane <- 0 until 128) {
             val r = dut.io.routes(lane)
             assert(r.valid.toBoolean == (lane < expected.size))
             if (lane < expected.size) {
               val (i,j,k) = expected(lane)
               assert(r.aFiber.toInt == i && r.bFiber.toInt == j)
-              assert(r.aSourceIndex.toInt == spread(as((i,k))))
-              assert(r.bSourceIndex.toInt == spread(bs((j,k))))
-              if (expected.size <= 128) {
+              assert(r.aSourceIndex.toInt == spread(if (matched) lane else as((i,k))))
+              assert(r.bSourceIndex.toInt == spread(if (matched) lane else bs((j,k))))
+              if (matched || expected.size <= 128) {
                 val lower = (BigInt(1) << k) - 1
-                assert(dut.io.aSources(r.aSourceIndex.toInt).toInt == (a(i) & lower).bitCount)
-                assert(dut.io.bSources(r.bSourceIndex.toInt).toInt == -(b(j) & lower).bitCount)
+                assert(dut.io.aSources(r.aSourceIndex.toInt).toInt == value(i, (a(i) & lower).bitCount))
+                assert(dut.io.bSources(r.bSourceIndex.toInt).toInt == value(j + 4, (b(j) & lower).bitCount))
               }
             }
           }

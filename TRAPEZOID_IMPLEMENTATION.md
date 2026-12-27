@@ -1486,6 +1486,42 @@ FPGA_TOP=UnifiedEndToEndSystem FPGA_SCALE=medium FPGA_CLOCK_NS=10 FPGA_ROUTE=1 \
   vivado -mode batch -source scripts/synth-unified-fpga.tcl
 ```
 
+## 9.13 Unified medium 的 TrIP 匹配操作数打包（2026-12-27）
+
+`--pack-matched-operands=true` 在生成时选择新路径，要求 `--scale=medium --distribution=benes`。省略开关时仍使用 §9.12 的双 B 扫描与在线求解。`--pe-rows=1` 可用于单行对照，省略时仍生成 16 行。单行保留 128 个 INT8 乘法 lane、4×4 fiber、K=128、共享 MRN、完整调度器与 1 MiB cache，cache 客户端随行数变为 11 个。
+
+1. `MultiFiberIntersection.buildMatchedOperands` 同时检测 16 个 pair 的交集，按 A、B 顺序每拍选一个非空 pair。全空命令用一拍完成。暂停时保存进度，完成后保持到 `consume`。
+2. 每侧的第一个 `RankPack` 把交集位图投影到该 fiber 的压缩值索引，第二个 `RankPack` 按 K 顺序从同一 `base` 追加 A、B 数值。每个乘积保留独立副本与 Pair ID。12 位计数保留所有匹配，最多写入前 128 个。超限仍由原调度器拆分重试。
+3. `TrapezoidPERow` 将两侧的物理输入位置 `spreadSourceIndex(128, lane)` 用同一组常量 `spreadControls(128)` 映射回逻辑 lane。在线求解器和控制缓存不再实例化。输出目录保留综合脚本需要的 `TrapezoidBenesRouteControl.sv`。DenseIP 满掩码直通、TrGT、TrGS、三级分发流水及反压逻辑保持原样。
+
+该配置以更多的 pair 扫描拍数换取确定的分发路径。非空且未溢出的稀疏命令计入 `commands` 和两侧 `FastRoutes`，搜索、回溯与控制等待计数为零。Vivado 可能把常量控制的交换网络化简为连线。资源和最高频率需重新综合与布线，尤其要检查两级 `RankPack` 的组合路径。
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=medium --pe-rows=1 --distribution=benes --dsp=true --pack-matched-operands=true --output=generated-unified-medium-1row-matched'
+
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=medium --pe-rows=1 --pack-matched-operands=true --category=MSxMS,MSxD --mode=TrIp,DenseIp --ms-basis-points=4000 --samples=1 --timeout=3000000 --measurements=target/matched/medium.csv'
+```
+
+仿真采用仓库 `EndToEndCycleSimulation` 的 128×128 固定非零数矩阵，`--ms-basis-points=4000` 指定 MS 密度为 40%（省略时为 20%）。两个版本对同一类别使用相同种子。计时从描述符握手到最后一次 C 写响应，读延迟 12 拍、写响应延迟 6 拍。每次检查完整输出与软件矩阵乘结果。此处的输入与访存模型独立于 U250 `host.cpp` 实验。
+
+单行 Verilator 实测，每类取 `sample=0`，表中加速比按 DenseIP 周期除以匹配打包 TrIP 周期计算。
+
+| 密度组合 | DenseIP 周期 | 匹配打包 TrIP 周期 | 相对 DenseIP | 匹配打包命令数 | 有效乘积数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MS × MS | 313,840 | 157,376 | 1.99× | 4,048 | 336,017 |
+| MS × D | 313,840 | 231,984 | 1.35× | 8,192 | 838,912 |
+
+四次运行均通过逐坐标校验，每次 768 个 DMA 读请求、16,384 个 C 写请求。两组匹配打包 TrIP 的 A/B 搜索、回溯和 `prepareCycles` 均为 0。单 PE 回归覆盖四模式切换、反压、16 个 pair 复用同一组 K 坐标、空交集、2,048 个匹配溢出和 temporal 端口。上述周期只覆盖单行系统的两种 IP 模式，尚未测量 16 行性能、Vivado 资源占用或实际板卡频率。
+
+**在线求解基线**。在相同矩阵上关闭打包，MS × MS 到 3,000,000 拍时只发出 2,560 个 C 写请求，MS × D 到 1,100,000 拍时只发出 1,536 个。两组都触发仿真超时，无法给出相对原版 TrIP 的精确加速比。MS × D 的 `prepareCycles` 为 1,044,638，占已运行周期的 95.0%，B 侧回溯 31,813 次。当前仓库的 `SEARCH_PARALLELISM=32` 控制每拍扫描宽度，未设置每条命令的搜索拍数上限。仿真 `--timeout` 仅限制测试时长，不会让硬件切换到拆批重试。
+
+可分别运行以下基线命令。超时会中止当前进程，因此每类单独运行。Medium TrIP 每 100,000 拍报告一次写请求、命令数、路由等待和回溯计数。
+
+```bash
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=medium --pe-rows=1 --pack-matched-operands=false --category=MSxMS --mode=TrIp --ms-basis-points=4000 --samples=1 --timeout=3000000'
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=medium --pe-rows=1 --pack-matched-operands=false --category=MSxD --mode=TrIp --ms-basis-points=4000 --samples=1 --timeout=1100000'
+```
+
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 
 按优先级建议：

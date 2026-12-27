@@ -28,6 +28,9 @@ object EndToEndCycleSimulation extends App {
       case "dsp" => System.setProperty("trapezoid.bench.dsp", parts(1))
       case "distribution" => System.setProperty("trapezoid.bench.distribution", parts(1))
       case "outstanding" => System.setProperty("trapezoid.bench.outstanding", parts(1))
+      case "pe-rows" => System.setProperty("trapezoid.bench.peRows", parts(1))
+      case "pack-matched-operands" => System.setProperty("trapezoid.bench.packMatchedOperands", parts(1))
+      case "ms-basis-points" => System.setProperty("trapezoid.bench.msBasisPoints", parts(1))
       case "measurements" => System.setProperty("trapezoid.bench.measurements", parts(1))
       case other => throw new IllegalArgumentException(s"unknown benchmark option $other")
     }
@@ -64,13 +67,18 @@ object EndToEndCycleSimulation extends App {
     sys.props.get("trapezoid.bench.writeLatency").map(_.toInt).getOrElse(6)
 
   private val outstanding = sys.props.get("trapezoid.bench.outstanding").map(_.toInt)
+  private val peRows = sys.props.get("trapezoid.bench.peRows").map(_.toInt)
+  private val packMatchedOperands = sys.props.get("trapezoid.bench.packMatchedOperands").exists(_.toBoolean)
+  require(mediumScale || (peRows.isEmpty && !packMatchedOperands),
+    "--pe-rows and matched operands require --scale=medium")
   require(mediumScale || mediumSmoke || outstanding.isEmpty, "--outstanding is for Unified medium only")
   private val distribution = sys.props.getOrElse("trapezoid.bench.distribution",
     if (mediumScale || mediumSmoke) "benes" else "crossbar")
   require(Set("crossbar", "benes").contains(distribution))
   private val mediumSystem = if (mediumScale || mediumSmoke)
     Some(UnifiedEndToEndRtlConfig("medium", preferDspMultipliers = true,
-      useBenesDistribution = distribution == "benes", outstanding = outstanding)) else None
+      useBenesDistribution = distribution == "benes", outstanding = outstanding,
+      packMatchedOperands = packMatchedOperands, peRows = peRows)) else None
   private val baseCfg = if (mediumScale) mediumSystem.get.core
     else if (mediumSmoke) mediumSystem.get.core.copy(peRows = 1, macLanes = 16, fiberWidth = 8,
       pairScanMfiu = false, pairReduceMrn = false,
@@ -146,7 +154,7 @@ object EndToEndCycleSimulation extends App {
     matrixCfg, gustCfg, CacheClusterConfig(cacheCfg, clusterCount = 4),
     maxCResults = dimension * dimension)
   if (mediumScale) require(systemCfg == UnifiedEndToEndRtlConfig("medium",
-    cfg.preferDspMultipliers, cfg.useBenesDistribution, outstanding),
+    cfg.preferDspMultipliers, cfg.useBenesDistribution, outstanding, packMatchedOperands, peRows),
     "medium simulation and deployment must use the same sizing")
   private val fiberCacheCfg = FiberCacheConfig(cfg, cacheCfg)
 
@@ -223,11 +231,12 @@ object EndToEndCycleSimulation extends App {
     ensurePaperKernel()
     markPaperKernelHierarchical()
   }
+  private val hierarchicalMedium = mediumScale && cfg.peRows > 1
   private val peFactory: TrapezoidConfig => TrapezoidPERowComponent =
     if (mediumScale || mediumSmoke) {
       val source = UnifiedMediumPeKernel.generate(cfg,
         Paths.get("simWorkspace", s"unified-$benchmarkScale-kernel").toAbsolutePath)
-      if (mediumScale) {
+      if (hierarchicalMedium) {
         val rtl = new String(Files.readAllBytes(source), StandardCharsets.UTF_8)
         val start = rtl.indexOf(s"module ${UnifiedMediumPeKernel.definition} (")
         require(start >= 0)
@@ -244,7 +253,8 @@ object EndToEndCycleSimulation extends App {
     }
 
   private val highlySparseBasisPoints = 50
-  private val mildlySparseBasisPoints = 2000
+  private val mildlySparseBasisPoints = sys.props.get("trapezoid.bench.msBasisPoints").map(_.toInt).getOrElse(2000)
+  require(mildlySparseBasisPoints >= 100 && mildlySparseBasisPoints < 10000)
   private val denseBasisPoints = 10000
 
   private val ipABase = 0x100
@@ -296,10 +306,14 @@ object EndToEndCycleSimulation extends App {
     Category("D x D", denseBasisPoints, denseBasisPoints, "DenseIp")
   )
   private val modeOrder = Vector("DenseIp", "TrIp", "TrGt", "TrGs")
-  private val categoryFilter = sys.props.get("trapezoid.bench.category")
+  private val categoryFilter = sys.props.get("trapezoid.bench.category").map(_.replace(" ", "").split(",").toSet)
+  private val modes = modeFilter.map(_.split(",").toSet)
+  require(categoryFilter.forall(_.subsetOf(categories.map(_.name.replace(" ", "")).toSet)),
+    s"unknown benchmark category $categoryFilter")
+  require(modes.forall(_.subsetOf(modeOrder.toSet)), s"unknown benchmark mode $modeFilter")
   private val selectedCategories = categories.filter(category =>
-    categoryFilter.forall(_.replace(" ", "") == category.name.replace(" ", "")))
-  private val selectedModes = modeOrder.filter(mode => modeFilter.forall(_ == mode))
+    categoryFilter.forall(_.contains(category.name.replace(" ", ""))))
+  private val selectedModes = modeOrder.filter(mode => modes.forall(_.contains(mode)))
   require(selectedCategories.nonEmpty, s"unknown benchmark category $categoryFilter")
   require(selectedModes.nonEmpty, s"unknown benchmark mode $modeFilter")
 
@@ -474,7 +488,7 @@ object EndToEndCycleSimulation extends App {
     .addSimulatorFlag("-CFLAGS -std=c++14")
     .addSimulatorFlag("-LDFLAGS -std=c++14")
     .addSimulatorFlag("-Wno-MODDUP")
-  if (paperScale || mediumScale) {
+  if (paperScale || hierarchicalMedium) {
     simConfig.addSimulatorFlag("--hierarchical")
     simConfig.addSimulatorFlag("--verilate-jobs 1")
     simConfig.addSimulatorFlag("--build-dep-bin /usr/bin/verilator_bin")
@@ -537,6 +551,9 @@ object EndToEndCycleSimulation extends App {
       dut.io.clear #= false
 
       val benesStart = readBenesCounters()
+      def benesDeltas = readBenesCounters().zip(benesStart).map {
+        case (after, before) => (after - before) & 0xffffffffL
+      }
       val mode = modeName match {
         case "DenseIp" => TrapezoidDataflow.DenseIp
         case "TrIp" => TrapezoidDataflow.TrIp
@@ -675,6 +692,12 @@ object EndToEndCycleSimulation extends App {
 
         dut.clockDomain.waitSampling()
         edge += 1
+        if (mediumScale && modeName == "TrIp" && edge % 100000 == 0) {
+          val counters = benesCounterNames.zip(benesDeltas).toMap
+          println(s"${workload.category.name} TrIp edge=$edge writes=$writeRequests/${expected.size} " +
+            s"commands=${counters("commands")} prepareCycles=${counters("prepareCycles")} " +
+            s"aBacktracks=${counters("aBacktracks")} bBacktracks=${counters("bBacktracks")}")
+        }
 
         if (descriptorFire) {
           startEdge = edge
@@ -786,13 +809,12 @@ object EndToEndCycleSimulation extends App {
         readActiveCycles, writeActiveCycles, readRequests, writeRequests,
         dut.io.cacheHitCount.toLong, dut.io.cacheMissCount.toLong,
         usefulMacs(workload), checksum(observed),
-        readBenesCounters().zip(benesStart).map {
-          case (after, before) => (after - before) & 0xffffffffL
-        }, trace.digest().map(byte => f"${byte & 255}%02x").mkString)
+        benesDeltas, trace.digest().map(byte => f"${byte & 255}%02x").mkString)
     }
 
     for (workload <- selectedWorkloads; mode <- selectedModes) {
       measurements += run(workload, mode)
+      println(s"${workload.category.name} sample ${workload.sample} $mode passed in ${measurements.last.totalCycles} cycles")
     }
   }
 
@@ -837,6 +859,7 @@ object EndToEndCycleSimulation extends App {
   }
   println(s"Benchmark scale: $benchmarkScale")
   println(s"Operand distribution: $distribution")
+  println(s"Matched operand packing: ${cfg.packMatchedOperands}")
   println(s"Matrix: ${dimension}x${dimension}; array: ${cfg.peRows} PE rows x " +
     s"${cfg.macLanes} MACs; cache: ${systemCfg.clusters.clusterCount} clusters x " +
     s"${systemCfg.clusters.banksPerCluster} banks")

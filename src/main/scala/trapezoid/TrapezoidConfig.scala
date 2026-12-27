@@ -36,9 +36,12 @@ case class TrapezoidConfig(
     pipelineBenes: Boolean = false,
     benesSearchParallelism: Int = 0,
     pairScanMfiu: Boolean = false,
-    pairReduceMrn: Boolean = false
+    pairReduceMrn: Boolean = false,
+    packMatchedOperands: Boolean = false
 ) {
   require(dataWidth > 0)
+  require(!packMatchedOperands || (pairScanMfiu && useBenesDistribution && !externalBenesControl),
+    "matched operands require pair scan and internally fixed Benes controls")
   require(!pairScanMfiu || (foldMfiu && maxFibers == 4 && macLanes == 128 && fiberWidth == 128),
     "pair scan requires the folded 4x4, K=128, 128-lane MFIU")
   require(!pairReduceMrn || (maxFibers == 4 && macLanes == 128 && dataWidth == 8 &&

@@ -153,7 +153,84 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
     val overflow = out Bool()
   }
 
-  if (cfg.pairScanMfiu) buildPaired() else new Original
+  if (cfg.packMatchedOperands) buildMatchedOperands()
+  else if (cfg.pairScanMfiu) buildPaired()
+  else new Original
+
+  private def buildMatchedOperands(): Unit = {
+    val pairs = cfg.maxFibers * cfg.maxFibers
+    val live = Bits(pairs bits)
+    for (row <- 0 until cfg.maxFibers; column <- 0 until cfg.maxFibers) {
+      live(row * cfg.maxFibers + column) := io.aValid(row) && io.bValid(column) &&
+        (io.aMask(row) & io.bMask(column)).orR
+    }
+    val visited = Reg(Bits(pairs bits)) init 0
+    val pending = live & ~visited
+    val selected = OHMasking.first(pending)
+    val pair = OHToUInt(selected)
+    val row = pair.takeHigh(cfg.fiberIndexWidth).asUInt
+    val column = pair.takeLow(cfg.fiberIndexWidth).asUInt
+    val aMask = io.aMask(row)
+    val bMask = io.bMask(column)
+    val common = aMask & bMask
+    val done = RegInit(False)
+    val count = Reg(UInt(cfg.matchCountWidth bits)) init 0
+    val step = io.run && !done && !io.consume
+    val append = step && pending.orR
+    val baseWidth = cfg.macLaneIndexWidth + 1
+    val base = Mux(count >= cfg.macLanes, U(cfg.macLanes, baseWidth bits), count.resize(baseWidth))
+
+    def pack(mask: Bits, values: Vec[SInt]): RankPack = {
+      val select = new RankPack(1, cfg.fiberWidth)
+      select.io.base := 0
+      select.io.valid := mask
+      select.io.data := common
+      val packed = new RankPack(cfg.dataWidth, cfg.macLanes)
+      packed.io.base := base
+      packed.io.valid := select.io.write & select.io.packedData
+      packed.io.data := values.asBits
+      packed
+    }
+    val packedA = pack(aMask, io.aValues(row))
+    val packedB = pack(bMask, io.bValues(column))
+    val aWords = packedA.io.packedData.subdivideIn(cfg.dataWidth bits)
+    val bWords = packedB.io.packedData.subdivideIn(cfg.dataWidth bits)
+    when(append) {
+      visited := visited | selected
+      count := count + CountOne(common).resize(cfg.matchCountWidth)
+    }
+    when(step) { done := !(pending & ~selected).orR }
+    when(io.consume) {
+      visited := 0
+      count := 0
+      done := False
+    }
+    io.complete := done
+    io.count := count
+    io.overflow := count > cfg.macLanes
+
+    for (lane <- 0 until cfg.macLanes) {
+      val physical = StaticBenesControls.spreadSourceIndex(cfg.distributionWidth, lane)
+      val storedA = Reg(SInt(cfg.dataWidth bits))
+      val storedB = Reg(SInt(cfg.dataWidth bits))
+      val storedPair = Reg(UInt(log2Up(pairs) bits))
+      when(append && packedA.io.write(lane)) {
+        storedA := aWords(lane).asSInt
+        storedB := bWords(lane).asSInt
+        storedPair := pair
+      }
+      val route = io.routes(lane)
+      route.valid := count > lane
+      route.aFiber := storedPair.takeHigh(cfg.fiberIndexWidth).asUInt
+      route.bFiber := storedPair.takeLow(cfg.fiberIndexWidth).asUInt
+      route.aSourceIndex := physical
+      route.bSourceIndex := physical
+      io.aSourceValid(physical) := route.valid
+      io.bSourceValid(physical) := route.valid
+      io.aSources(physical) := storedA
+      io.bSources(physical) := storedB
+    }
+  }
 
   private def buildPaired(): Unit = {
     val scan = new PairScan

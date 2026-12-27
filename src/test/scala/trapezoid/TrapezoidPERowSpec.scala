@@ -326,8 +326,9 @@ class TrapezoidPERowSpec extends AnyFunSuite {
     }
   }
 
-  if (useBenesDistribution) test("medium paired PE shares the narrow tree across all modes and temporal ports") {
-    val c = UnifiedEndToEndRtlConfig("medium").core
+  if (useBenesDistribution) for (matched <- Seq(false, true))
+    test(s"medium ${if (matched) "matched" else "paired"} PE shares the narrow tree across all modes and temporal ports") {
+    val c = UnifiedEndToEndRtlConfig("medium", true, true, packMatchedOperands = matched).core
     simConfig.compile(new TrapezoidPERow(c)).doSim { dut =>
       dut.clockDomain.forkStimulus(10)
       clearInputs(dut, c)
@@ -335,6 +336,8 @@ class TrapezoidPERowSpec extends AnyFunSuite {
       val rng = new scala.util.Random(104)
       val full = (BigInt(1) << 128) - 1
       val part = (BigInt(1) << 32) - 1
+      val shared = BigInt("80010000008000800001010000008001", 16)
+      def multicast(index: Int) = matched && index % 8 == 1 && index > 1
       import TrapezoidDataflow._
       val modes = Vector.fill(5)(Vector(DenseIp, TrIp, TrGt, TrGs, TrIp, TrIp, TrGs, DenseIp)).flatten
       var sent, received, cycle = 0
@@ -356,15 +359,16 @@ class TrapezoidPERowSpec extends AnyFunSuite {
           for (i <- 0 until 4) {
             val a = cmd.trip.a(i)
             val b = cmd.trip.b(i)
-            a.valid #= (i == 3 || slot == 4)
-            a.mask #= full
-            a.tag #= 500 + sent
+            a.valid #= (i == 3 || slot == 4 || multicast(sent))
+            a.mask #= (if (multicast(sent)) shared else full)
+            a.tag #= 500 + sent + (if (multicast(sent)) i else 0)
             b.valid #= (mode != DenseIp || i == 2)
             b.tag #= 900 + i
-            b.mask #= (if (slot == 5) BigInt(0) else if (slot == 1) part << (32*i) else full)
+            b.mask #= (if (multicast(sent)) shared else if (slot == 5) BigInt(0)
+              else if (slot == 1) part << (32*i) else full)
             for (k <- 0 until 128) {
-              a.values(k) #= (if (mode == DenseIp) -128 else sent+1)
-              b.values(k) #= (if (mode == DenseIp) -128 else -(i+1))
+              a.values(k) #= (if (multicast(sent)) sent + i - k % 8 else if (mode == DenseIp) -128 else sent+1)
+              b.values(k) #= (if (multicast(sent)) -1 - i - k % 8 else if (mode == DenseIp) -128 else -(i+1))
             }
             val ga = cmd.gustavson.a(i*32)
             ga.valid #= true
@@ -390,7 +394,7 @@ class TrapezoidPERowSpec extends AnyFunSuite {
           val r = dut.io.response.payload
           val slot = received % 8
           val mode = modes(received)
-          val n = Vector(1,4,2,16,0,0,0,1)(slot)
+          val n = if (multicast(received)) 16 else Vector(1,4,2,16,0,0,0,1)(slot)
           assert(r.mode.toEnum == mode && r.responseTag.toInt == received % 16)
           assert(r.overflow.toBoolean == (slot == 4 || slot == 6), s"overflow at $received")
           assert(r.count.toInt == n, s"count at $received")
@@ -399,14 +403,19 @@ class TrapezoidPERowSpec extends AnyFunSuite {
             val result = r.results(i)
             assert(result.valid.toBoolean == (i < n))
             if (i < n) {
-              assert(result.row.toInt == 500 + received)
-              assert(result.column.toInt == 900 + (if (mode == DenseIp) 2 else i))
-              val expected = if (mode == DenseIp) 2097152 else if (mode == TrIp) -32*(received+1)*(i+1)
+              val rowOffset = if (multicast(received)) i / 4 else 0
+              val colOffset = if (multicast(received)) i % 4 else if (mode == DenseIp) 2 else i
+              assert(result.row.toInt == 500 + received + rowOffset)
+              assert(result.column.toInt == 900 + colOffset)
+              val expected = if (multicast(received)) (0 until 8).map(index =>
+                (received + rowOffset - index) * (-1 - colOffset - index)).sum
+                else if (mode == DenseIp) 2097152 else if (mode == TrIp) -32*(received+1)*(i+1)
                 else if (mode == TrGt) -4*(received+1) else -2*(received+1)
               assert(result.value.toLong == expected, s"value at $received lane $i")
               assert(result.endOfTile.toBoolean == (received % 3 == 0))
               if (mode == TrIp) {
-                assert(r.destinationBank(i).toInt == 3 && r.destinationWordOffset(i).toInt == i)
+                assert(r.destinationBank(i).toInt == (if (multicast(received)) rowOffset else 3))
+                assert(r.destinationWordOffset(i).toInt == colOffset)
               }
             }
           }
@@ -417,6 +426,13 @@ class TrapezoidPERowSpec extends AnyFunSuite {
       }
       assert(blocked && received == modes.size)
       assert(firstMac >= 0 && firstMrn - firstMac == 7, s"MAC $firstMac, MRN $firstMrn")
+      if (matched) {
+        val counters = dut.io.benesPerformance
+        assert(counters.commands.toLong == 5)
+        assert(counters.aFastRoutes.toLong == 5 && counters.bFastRoutes.toLong == 5)
+        assert(counters.aSearches.toLong == 0 && counters.bSearches.toLong == 0)
+        assert(counters.prepareCycles.toLong == 0)
+      }
       for (i <- 0 until 4) {
         val req = dut.io.temporalMrnInputs(i)
         req.valid #= true

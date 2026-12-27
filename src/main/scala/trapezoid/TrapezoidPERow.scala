@@ -282,21 +282,40 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   val bDistributed = Vec(SInt(cfg.dataWidth bits), cfg.macLanes)
   val routedOverflow = Bool()
   // Exposed only for legacy Beneš fault-injection tests.
-  val aResult = if (cfg.useBenesDistribution && !cfg.externalBenesControl)
-    Reg(BenesRouteControlResult(cfg)) else null
-  val bResult = if (cfg.useBenesDistribution && !cfg.externalBenesControl)
-    Reg(BenesRouteControlResult(cfg)) else null
-  if (cfg.externalBenesControl) {
-    // The scheduler supplies verified controls for these exact MFIU masks.
-    // Controls and fibers share the atomic descriptor FIFO and backpressure.
+  private val onlineBenes = cfg.useBenesDistribution && !cfg.externalBenesControl && !cfg.packMatchedOperands
+  val aResult = if (onlineBenes) Reg(BenesRouteControlResult(cfg)) else null
+  val bResult = if (onlineBenes) Reg(BenesRouteControlResult(cfg)) else null
+  if (cfg.externalBenesControl || cfg.packMatchedOperands) {
     val aBenesFabric = new BenesDistributionFabric(cfg)
     val bBenesFabric = new BenesDistributionFabric(cfg)
     if (cfg.pipelineBenes) {
       aBenesFabric.io.advance := fabricAdvance
       bBenesFabric.io.advance := fabricAdvance
     }
-    aBenesFabric.io.controls := input.trip.aControls
-    bBenesFabric.io.controls := input.trip.bControls
+    if (cfg.packMatchedOperands) {
+      val fixedControls = B(StaticBenesControls.spreadControls(cfg.distributionWidth),
+        cfg.benesControlWidth bits)
+      aBenesFabric.io.controls := fixedControls
+      bBenesFabric.io.controls := fixedControls
+      val commands = Reg(UInt(32 bits)) init 0
+      when(routeCommit && sparseRouteNeedsControl) { commands := commands + 1 }
+      io.benesPerformance.commands := commands
+      io.benesPerformance.aFastRoutes := commands
+      io.benesPerformance.bFastRoutes := commands
+      io.benesPerformance.aCacheHits := 0
+      io.benesPerformance.bCacheHits := 0
+      io.benesPerformance.aSearches := 0
+      io.benesPerformance.bSearches := 0
+      io.benesPerformance.prepareCycles := 0
+      io.benesPerformance.aSearchCycles := 0
+      io.benesPerformance.bSearchCycles := 0
+      io.benesPerformance.aBacktracks := 0
+      io.benesPerformance.bBacktracks := 0
+    } else {
+      aBenesFabric.io.controls := input.trip.aControls
+      bBenesFabric.io.controls := input.trip.bControls
+      io.benesPerformance := BenesPerformanceCounters().getZero
+    }
     for (lane <- 0 until cfg.macLanes) {
       aBenesFabric.io.sources(lane) := mfiu.io.aSources(lane).asBits ## mfiu.io.aSourceValid(lane)
       bBenesFabric.io.sources(lane) := mfiu.io.bSources(lane).asBits ## mfiu.io.bSourceValid(lane)
@@ -306,8 +325,6 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
     routeControlsReady := True
     aRouteRoutable := True
     bRouteRoutable := True
-    // No online search, fast-control generator, route cache or wait state.
-    io.benesPerformance := BenesPerformanceCounters().getZero
   } else if (cfg.useBenesDistribution) {
     val aBenesControls: BenesRouteControlGenerator =
       if (cfg.macLanes > 16) new PipelinedBenesRouteControlGenerator(cfg)

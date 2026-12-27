@@ -13,6 +13,17 @@ class UnifiedMediumConfigSpec extends AnyFunSuite {
     try assert(lines.getLines().exists(_.contains(".SEARCH_PARALLELISM")))
     finally lines.close()
   }
+  test("matched operands require an internally controlled medium Benes fabric") {
+    val baseline = UnifiedEndToEndRtlConfig("medium")
+    assert(!baseline.core.packMatchedOperands)
+    val single = UnifiedEndToEndRtlConfig("medium", true, true, packMatchedOperands = true, peRows = Some(1))
+    assert(single.core == baseline.core.copy(peRows = 1, packMatchedOperands = true))
+    assert(single.cache.clientCount == 11 && single.matrix.tile.maxRows == 4)
+    assertThrows[IllegalArgumentException](single.core.copy(pairScanMfiu = false))
+    assertThrows[IllegalArgumentException](single.core.copy(externalBenesControl = true))
+    assertThrows[IllegalArgumentException](UnifiedEndToEndRtlConfig("medium", true, false, packMatchedOperands = true))
+    assertThrows[IllegalArgumentException](UnifiedEndToEndRtlConfig("small", true, true, packMatchedOperands = true))
+  }
   test("Unified medium has shared-array scheduler capacity and 1 MiB 512-bit cache") {
     val system = UnifiedEndToEndRtlConfig("medium")
     assert(system == UnifiedEndToEndRtlConfig("medium", true, true))

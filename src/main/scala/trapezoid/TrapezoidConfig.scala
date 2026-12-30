@@ -37,7 +37,8 @@ case class TrapezoidConfig(
     benesSearchParallelism: Int = 0,
     pairScanMfiu: Boolean = false,
     pairReduceMrn: Boolean = false,
-    packMatchedOperands: Boolean = false
+    packMatchedOperands: Boolean = false,
+    timingCuts: Boolean = false
 ) {
   require(dataWidth > 0)
   require(!packMatchedOperands || (pairScanMfiu && useBenesDistribution && !externalBenesControl),
@@ -106,6 +107,10 @@ case class TrapezoidConfig(
   }
   /** Baseline command-to-response latency used by the compact PE path. */
   val pePipelineStages: Int = 3 + mrnReductionLevels + responseFifoDepth
+  val peOutstandingWidth: Int = if (timingCuts) {
+    val capacity = 4 + 2 + 2 + 1 + 3 + 2 + 1 + 4 + responseFifoDepth
+    log2Up(capacity + 1)
+  } else log2Up(pePipelineStages + 2)
   val aRegisterIndexWidth: Int = math.max(1, log2Up(macLanes))
   val macLanesPerSubrow: Int = macLanes / localBanks
   val matchCountWidth: Int = log2Up(maxFibers * maxFibers * fiberWidth + 1)

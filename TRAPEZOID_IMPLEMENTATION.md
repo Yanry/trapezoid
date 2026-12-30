@@ -1522,6 +1522,57 @@ sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=medium --pe-r
 sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=medium --pe-rows=1 --pack-matched-operands=false --category=MSxD --mode=TrIp --ms-basis-points=4000 --samples=1 --timeout=1100000'
 ```
 
+## 9.14 Unified medium 时序优化（v0.108，2026-12-29）
+
+在 §9.13 的单行 128 lane 配置上增加 `--timing-cuts=true`。生成器和 `EndToEndCycleSimulation` 均默认关闭此选项。`--pack-matched-operands=true` 独立控制 TrIP 匹配打包。保留四种数据流、命令及响应格式、乘法器数量、Beneš 分发、MFIU、MRN 内部归约树及 cache 结构。
+
+| 路径 | 开启时的变化 | 握手与延迟 |
+| --- | --- | --- |
+| PE → MRN | 在三级 PairReduce 和四级共享树之间加入深度 2、读延迟 1 拍的 FIFO，保存整条 16 lane 归约请求 | 上游 `ready` 由 FIFO 本地满标志产生。无阻塞首条 DenseIP 从 MAC 到 MRN 输出由 7 拍变为 8 拍 |
+| TrGT 源选择 | 128 个候选用 7 层平衡树求最小行号。无效项取最大行号，另用 pending 位区分实际有效源 | 同行轮转，满 FIFO 暂时跳过并保留游标 |
+| TrGT 取数 | `FindA` 用当前描述符检查地址并锁存，`RequestLine` 保留 `aIndex` 探测，SRAM 数据可用时锁存元素、索引和后续有效标志 | `EmitLine` 在 `bPush.fire` 后推进有效元素，空行直接跳过。`terminalPending` 在最后一批排空后锁存结束请求，握手前停止接收 B |
+| TrGS 累加 | 每个 bank 暂存一个仲裁结果，查询本 bank 的有效位。medium 每 bank 128 项 | 同 bank 读改写完成后才消费下一项。等待所有待发 lane、暂存项和 SRAM 更新排空后结束响应 |
+| 在途计数 | 共享 PE 和 TrGS 按 medium 的 21 项容量使用 5 位计数器 | 避免尚有命令在途时计数回绕 |
+
+**TrGT 尾项保护在两种配置下都生效。** 缩比 MS × MS 回归曾在 `C[1,3]` 先后收到 18 和 9 两次写回。旧路径在尾项已经写入 partial SRAM、缓冲区尚未切换时仍可接收新命令。`StreamingGustavsonTileEngine` 现在在开始单独排空旧流或提交尾项时置位 `trGtTailSealed`，等切换缓冲后再接收下一批。重复坐标由下一轮归并为 27，最终仅写回一次。该保护独立于乱序排空标志 `trGtDrainActive`。复现未经此修正的历史基线可使用提交 `0e57757`。
+
+**部署与时序检查**
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=medium --pe-rows=1 --distribution=benes --dsp=true --pack-matched-operands=true --timing-cuts=true --output=generated-unified-medium-1row-v108'
+
+FPGA_SCALE=medium FPGA_RTL_DIR=generated-unified-medium-1row-v108 \
+FPGA_CLOCK_NS=40 FPGA_ROUTE=1 FPGA_OUT=target/u250-v108 \
+vivado -mode batch -source scripts/synth-unified-fpga.tcl
+```
+
+单行综合文件为 `UnifiedEndToEndSystem.v`、`TrapezoidSram.v` 和 `TrapezoidBenesRouteControl.sv`。顶层已包含 PE 定义。生成 16 行时改用 `--pe-rows=16` 并更换输出目录。25 MHz 对应 40 ns 约束，需检查 `routed_timing.rpt` 的建立、保持时间和未约束路径，并在集成平台复核。当前环境无 Vivado，尚未验证布线后的频率和资源。
+
+**回归命令**
+
+```bash
+sbt -batch 'testOnly trapezoid.TrapezoidPERowSpec -- -z "medium timing"' 'testOnly trapezoid.GustavsonTileEngineSpec trapezoid.TimingCachedTrGtSpec trapezoid.TimingGustavsonFrontendsSpec trapezoid.CachedTrGtPingPongSpec trapezoid.GustavsonFrontendsSpec'
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=medium-smoke --timing-cuts=true --samples=1 --ms-basis-points=4000 --measurements=target/timing-v108-on.csv'
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=medium-smoke --timing-cuts=false --samples=1 --ms-basis-points=4000 --measurements=target/timing-v108-off.csv'
+```
+
+**本地 Verilator 验证结果**
+
+54 项定向测试通过，包括实际 128 lane PE 上的四模式切换、响应反压、首条 DenseIP 的 8 拍延迟和 temporal 端口。单行 medium 合并后的顶层文件通过 `verilator --lint-only -Wno-fatal`，仍有位宽、无符号和常量比较警告。
+
+下表为 `medium-smoke` 实测 `totalCycles`，每格按“关闭 → 开启”排列。两次运行均使用尾项保护、16×16 矩阵、1 行 × 16 lane、K 分块宽度 8、在线 Beneš、MS 密度 40%、每类 1 个样本。两组各 24 项逐元素校验全部通过，逐项核对的校验和、有效乘积数及 DMA 读写请求数一致。
+
+| A × B | DenseIP | TrIP | TrGT | TrGS |
+| --- | ---: | ---: | ---: | ---: |
+| HS × HS | 4267 → 4523 | 1104 → 1136 | 419 → 421 | 349 → 349 |
+| HS × MS | 4303 → 4559 | 1140 → 1172 | 496 → 498 | 349 → 349 |
+| HS × D | 4312 → 4568 | 1149 → 1181 | 524 → 526 | 349 → 349 |
+| MS × MS | 5090 → 5346 | 5387 → 5449 | 7842 → 7845 | 3023 → 3025 |
+| MS × D | 5155 → 5411 | 4019 → 4147 | 11978 → 12005 | 3024 → 3026 |
+| D × D | 5163 → 5419 | 5691 → 5947 | 25846 → 25862 | 6720 → 6722 |
+
+该缩比回归用于检查时序切分后的功能和握手。完整 128×128 矩阵、固定 Beneš 和 5 拍 AXI 延迟的参考实验尚未在本地复跑。缩比数据不能用于推断部署加速比。
+
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 
 按优先级建议：

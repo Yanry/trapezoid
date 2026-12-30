@@ -251,6 +251,34 @@ class GustavsonTileEngineSpec extends AnyFunSuite {
     }
   }
 
+  test("TrGT merges the same coordinate arriving just after the previous tail write") {
+    simConfig.compile {
+      val dut = new GustavsonTileEngine(headFifoTileCfg.copy(core = cfg.copy(timingCuts = true)))
+      dut.writeEnable.simPublic()
+      dut
+    }.doSim { dut =>
+      dut.clockDomain.forkStimulus(10)
+      dut.io.clear #= false
+      dut.io.result.ready #= true
+      clearPayload(dut)
+      issue(dut, TrapezoidDataflow.TrGt, endOfTile = false,
+        a = Seq((1, 0, 6)), b = Seq((0, 0, 3, 3)))
+      var waited = 0
+      while (!dut.writeEnable.toBoolean && waited < 100) {
+        dut.clockDomain.waitSampling()
+        sleep(1)
+        waited += 1
+      }
+      assert(dut.writeEnable.toBoolean)
+      dut.clockDomain.waitSampling()
+      sleep(1)
+      issue(dut, TrapezoidDataflow.TrGt, endOfTile = true,
+        a = Seq((1, 1, 3)), b = Seq((0, 1, 3, 3)))
+      assert(collect(dut) == Seq((1, 3, 27L, true)))
+      assert(!dut.io.overflow.toBoolean)
+    }
+  }
+
   test("TrGT starts a new ordered epoch when a subrow changes B stream") {
     simConfig.compile(new GustavsonTileEngine(headFifoTileCfg)).doSim { dut =>
       dut.clockDomain.forkStimulus(10)

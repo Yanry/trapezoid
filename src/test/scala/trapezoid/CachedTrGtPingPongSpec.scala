@@ -75,8 +75,12 @@ class SharedTrGtAdapterHarness(systemCfg: EndToEndSystemConfig) extends Componen
   tile.io.trgsResultLine(0).ready := True
 }
 
-class CachedTrGtPingPongSpec extends AnyFunSuite {
+class CachedTrGtPingPongSpec extends CachedTrGtChecks(timingCuts = false)
+class TimingCachedTrGtSpec extends CachedTrGtChecks(timingCuts = true)
+
+abstract class CachedTrGtChecks(timingCuts: Boolean) extends AnyFunSuite {
   private val cfg = TrapezoidConfig(
+    timingCuts = timingCuts,
     dataWidth = 8,
     accumulatorWidth = 32,
     coordinateWidth = 8,
@@ -237,6 +241,7 @@ class CachedTrGtPingPongSpec extends AnyFunSuite {
   private def checkStreams(localDepth: Int, sources: Range, groups: Int,
       columnsPerSource: Int, columnStride: Int, blockedSource: Option[Int] = None): Unit = {
     val denseCfg = TrapezoidConfig(
+      timingCuts = timingCuts,
       dataWidth = 8, accumulatorWidth = 32, coordinateWidth = 8,
       fiberWidth = 8, maxFibers = 2, macLanes = 16,
       cacheLineWords = 4, outputLanes = 4, peRows = 1,

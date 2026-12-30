@@ -326,9 +326,12 @@ class TrapezoidPERowSpec extends AnyFunSuite {
     }
   }
 
-  if (useBenesDistribution) for (matched <- Seq(false, true))
-    test(s"medium ${if (matched) "matched" else "paired"} PE shares the narrow tree across all modes and temporal ports") {
-    val c = UnifiedEndToEndRtlConfig("medium", true, true, packMatchedOperands = matched).core
+  if (useBenesDistribution) for ((variant, matched, timingCuts) <- Seq(
+    ("paired", false, false), ("matched", true, false), ("timing", true, true)))
+    test(s"medium $variant PE shares the narrow tree across all modes and temporal ports") {
+    val c = UnifiedEndToEndRtlConfig("medium", true, true, packMatchedOperands = matched,
+      timingCuts = timingCuts).core
+    if (timingCuts) assert(c.peOutstandingWidth == 5)
     simConfig.compile(new TrapezoidPERow(c)).doSim { dut =>
       dut.clockDomain.forkStimulus(10)
       clearInputs(dut, c)
@@ -425,7 +428,8 @@ class TrapezoidPERowSpec extends AnyFunSuite {
         cycle += 1
       }
       assert(blocked && received == modes.size)
-      assert(firstMac >= 0 && firstMrn - firstMac == 7, s"MAC $firstMac, MRN $firstMrn")
+      val expectedLatency = if (timingCuts) 8 else 7
+      assert(firstMac >= 0 && firstMrn - firstMac == expectedLatency, s"MAC $firstMac, MRN $firstMrn")
       if (matched) {
         val counters = dut.io.benesPerformance
         assert(counters.commands.toLong == 5)

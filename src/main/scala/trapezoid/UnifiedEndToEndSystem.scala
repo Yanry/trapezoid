@@ -640,13 +640,15 @@ class CachedTrGtSubrowAdapter(
   io.fillGroupState := fillGroup
 
   val currentChoices = descriptorChoices(executeGroup, currentIndex)
-  val currentDescriptor = readDescriptor(currentChoices)
+  val lookupDescriptor = readDescriptor(currentChoices)
+  val currentDescriptor = if (cfg.timingCuts)
+    RegNextWhen(lookupDescriptor, state === CachedTrGtState.FindA)
+  else lookupDescriptor
   val currentValidBits = for (context <- 0 until groupCount; source <- 0 until cfg.macLanes)
     yield aValid(context)(source)
   val currentAValid = currentChoices.zip(currentValidBits)
     .map { case (selected, valid) => selected && valid }.reduce(_ || _)
   val currentA = currentDescriptor.a
-  val currentBBase = currentDescriptor.bBaseAddress
   val currentLineCount = currentDescriptor.lineCount
 
   val lineElements = Vec(TrGsB(cfg), gustCfg.elementsPerLine)
@@ -698,6 +700,16 @@ class CachedTrGtSubrowAdapter(
   }
   val selectedElementValid = elementChoices.orR
   val selectedElement = lineElements(selectedElementIndex)
+  val laterElement = (elementChoices & ~OHMasking.first(elementChoices)).orR
+
+  private def holdForEmit[T <: Data](value: T): T = if (cfg.timingCuts)
+    RegNextWhen(value, state === CachedTrGtState.RequestLine && currentLineDataReady)
+  else value
+
+  val emitValid = holdForEmit(selectedElementValid)
+  val emitElement = holdForEmit(selectedElement)
+  val emitIndex = holdForEmit(selectedElementIndex)
+  val emitLater = holdForEmit(laterElement)
 
   val backgroundGroup = !executeGroup
   val executeNeedsALoad = groupReady(executeGroup.asUInt) &&
@@ -706,7 +718,7 @@ class CachedTrGtSubrowAdapter(
     !aLoadComplete(backgroundGroup.asUInt)
   val foregroundStartNeedsPort = !schedulerStarted && !executeNeedsALoad &&
     (state === CachedTrGtState.Start ||
-      (state === CachedTrGtState.EmitLine && selectedElementValid))
+      (state === CachedTrGtState.EmitLine && emitValid))
   val aLoadGroup = Mux(executeNeedsALoad, executeGroup, backgroundGroup)
   val aLoadContext = aLoadGroup.asUInt
   val loadAChoices = Bits(cfg.macLanes bits)
@@ -751,19 +763,35 @@ class CachedTrGtSubrowAdapter(
     pendingSourceRow(index) := Mux(executeGroup,
       sourceDescriptors(1)(index).a.row, sourceDescriptors(0)(index).a.row)
   }
-  val minimumPendingRow = UInt(cfg.coordinateWidth bits)
-  minimumPendingRow := 0
-  for (index <- 0 until cfg.macLanes) {
-    val earlierRow = (0 until cfg.macLanes).map { other =>
-      val lower = pendingSourceRow(other) < pendingSourceRow(index)
-      val sameEarlier = if (other < index)
-        pendingSourceRow(other) === pendingSourceRow(index)
-      else False
-      pendingSource(other) && (lower || sameEarlier)
-    }.reduce(_ || _)
-    when(pendingSource(index) && !earlierRow) {
-      minimumPendingRow := pendingSourceRow(index)
+  val minimumPendingRow = if (cfg.timingCuts) {
+    def minimum(rows: IndexedSeq[UInt]): UInt = {
+      if (rows.size == 1) rows.head
+      else {
+        val (first, second) = rows.splitAt(rows.size / 2)
+        val left = minimum(first)
+        val right = minimum(second)
+        Mux(left < right, left, right)
+      }
     }
+    val inactive = U((BigInt(1) << cfg.coordinateWidth) - 1, cfg.coordinateWidth bits)
+    minimum((0 until cfg.macLanes).map(index =>
+      Mux(pendingSource(index), pendingSourceRow(index), inactive)))
+  } else {
+    val minimum = UInt(cfg.coordinateWidth bits)
+    minimum := 0
+    for (index <- 0 until cfg.macLanes) {
+      val earlierRow = (0 until cfg.macLanes).map { other =>
+        val lower = pendingSourceRow(other) < pendingSourceRow(index)
+        val sameEarlier = if (other < index)
+          pendingSourceRow(other) === pendingSourceRow(index)
+        else False
+        pendingSource(other) && (lower || sameEarlier)
+      }.reduce(_ || _)
+      when(pendingSource(index) && !earlierRow) {
+        minimum := pendingSourceRow(index)
+      }
+    }
+    minimum
   }
   val nextAChoices = Bits(cfg.macLanes bits)
   for (index <- 0 until cfg.macLanes) {
@@ -850,30 +878,30 @@ class CachedTrGtSubrowAdapter(
       when(state === CachedTrGtState.RequestLine || state === CachedTrGtState.EmitLine) {
         schedulerBPush(subrow).payload.aIndex := currentIndex.resized
       }
-      when(state === CachedTrGtState.EmitLine && selectedElementValid) {
+      when(state === CachedTrGtState.EmitLine && emitValid) {
         schedulerBPush(subrow).valid := True
         schedulerBPush(subrow).payload.valid := True
-        schedulerBPush(subrow).payload.k := selectedElement.k
-        schedulerBPush(subrow).payload.column := selectedElement.column
-        schedulerBPush(subrow).payload.value := selectedElement.value
+        schedulerBPush(subrow).payload.k := emitElement.k
+        schedulerBPush(subrow).payload.column := emitElement.column
+        schedulerBPush(subrow).payload.value := emitElement.value
       }
     }
   }
 
   val startWithFirstElement = state === CachedTrGtState.EmitLine &&
-    selectedElementValid && !schedulerStarted
+    emitValid && !schedulerStarted
   schedulerStart.valid := state === CachedTrGtState.Start ||
     startWithFirstElement
   when(state === CachedTrGtState.Finish) {
     schedulerFinish := True
   }
 
-  val exclusiveEnd = currentBBase.resize(cacheCfg.addressWidth + 1) +
-    currentLineCount.resize(cacheCfg.addressWidth + 1)
+  val exclusiveEnd = lookupDescriptor.bBaseAddress.resize(cacheCfg.addressWidth + 1) +
+    lookupDescriptor.lineCount.resize(cacheCfg.addressWidth + 1)
   val addressLimit = U(BigInt(1) << cacheCfg.addressWidth,
     cacheCfg.addressWidth + 1 bits)
   val currentAddressError = currentAValid &&
-    (currentLineCount === 0 || exclusiveEnd > addressLimit)
+    (lookupDescriptor.lineCount === 0 || exclusiveEnd > addressLimit)
   val fillAllocationBase = Mux(groupCollectOpen(fillGroup.asUInt),
     groupLineAllocation(fillGroup.asUInt), U(0, prefetchCountWidth bits))
   val fillAllocationEnd = fillAllocationBase +
@@ -986,14 +1014,14 @@ class CachedTrGtSubrowAdapter(
       elementCursor := sourceElementCursor(executeGroup.asUInt)(
         currentIndex.resized)
       val currentWindowReady = prefetchValid(executeGroup.asUInt)(
-        currentLineBase + sourceLineIndex(executeGroup.asUInt)(
+        lookupDescriptor.lineBase + sourceLineIndex(executeGroup.asUInt)(
           currentIndex.resized).resized)
       val executeWindowMatches = prefetchActive(executeGroup.asUInt) &&
         prefetchAIndex(executeGroup.asUInt) === currentIndex.resized
       when(!currentWindowReady && !executeWindowMatches) {
         prefetchActive(executeGroup.asUInt) := True
         prefetchAIndex(executeGroup.asUInt) := currentIndex.resized
-        prefetchLineCount(executeGroup.asUInt) := currentLineCount
+        prefetchLineCount(executeGroup.asUInt) := lookupDescriptor.lineCount
       }
       // Prefetched data still lives behind a synchronous SRAM read port.
       state := CachedTrGtState.RequestLine
@@ -1102,21 +1130,12 @@ class CachedTrGtSubrowAdapter(
     }
   }
 
-  val laterElement = Bool()
-  laterElement := False
-  for (element <- 0 until gustCfg.elementsPerLine) {
-    when(selectedElementValid && element > selectedElementIndex &&
-        lineElements(element).valid) { laterElement := True }
-  }
   val bPushFire = schedulerBPush.map(_.fire).reduce(_ || _)
   val consumeCurrentLine = state === CachedTrGtState.EmitLine &&
-    ((!selectedElementValid) || (selectedElementValid &&
-      !laterElement && bPushFire))
-  val nextLineIndex = (requestIndex + 1).resized
-  when(state === CachedTrGtState.EmitLine && selectedElementValid &&
-      bPushFire && laterElement) {
+    (!emitValid || (!emitLater && bPushFire))
+  when(state === CachedTrGtState.EmitLine && emitValid && bPushFire && emitLater) {
     sourceElementCursor(executeContext)(currentIndex.resized) :=
-      (selectedElementIndex + 1).resize(elementIndexWidth)
+      (emitIndex + 1).resize(elementIndexWidth)
     currentIndex := (currentIndex + 1).resized
     state := CachedTrGtState.FindA
   }

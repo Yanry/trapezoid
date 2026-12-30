@@ -816,7 +816,14 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   // mode policy: DenseIp/TrIP/TrGS enter directly, while TrGT performs its
   // radix-K source-head merge before entering the same tree.
   val mrnTree = new DualModeRadixKMrnTree(mrnCfg)
-  mrnTree.io.input << reductionInput
+  if (cfg.timingCuts) {
+    val mrnIngress = new StreamFifoLowLatency(PERowReductionPayload(mrnCfg),
+      depth = 2, latency = 1, useVec = false)
+    mrnIngress.io.push << reductionInput
+    mrnTree.io.input << mrnIngress.io.pop
+  } else {
+    mrnTree.io.input << reductionInput
+  }
   if (cfg.pairReduceMrn) {
     mrnTree.io.program.valid := False
     mrnTree.io.program.payload := SpatialMrnControlWrite(mrnCfg).getZero

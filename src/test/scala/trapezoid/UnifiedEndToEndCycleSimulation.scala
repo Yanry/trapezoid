@@ -30,6 +30,7 @@ object EndToEndCycleSimulation extends App {
       case "outstanding" => System.setProperty("trapezoid.bench.outstanding", parts(1))
       case "pe-rows" => System.setProperty("trapezoid.bench.peRows", parts(1))
       case "pack-matched-operands" => System.setProperty("trapezoid.bench.packMatchedOperands", parts(1))
+      case "timing-cuts" => System.setProperty("trapezoid.bench.timingCuts", parts(1))
       case "ms-basis-points" => System.setProperty("trapezoid.bench.msBasisPoints", parts(1))
       case "measurements" => System.setProperty("trapezoid.bench.measurements", parts(1))
       case other => throw new IllegalArgumentException(s"unknown benchmark option $other")
@@ -69,6 +70,7 @@ object EndToEndCycleSimulation extends App {
   private val outstanding = sys.props.get("trapezoid.bench.outstanding").map(_.toInt)
   private val peRows = sys.props.get("trapezoid.bench.peRows").map(_.toInt)
   private val packMatchedOperands = sys.props.get("trapezoid.bench.packMatchedOperands").exists(_.toBoolean)
+  private val timingCuts = sys.props.get("trapezoid.bench.timingCuts").exists(_.toBoolean)
   require(mediumScale || (peRows.isEmpty && !packMatchedOperands),
     "--pe-rows and matched operands require --scale=medium")
   require(mediumScale || mediumSmoke || outstanding.isEmpty, "--outstanding is for Unified medium only")
@@ -78,7 +80,7 @@ object EndToEndCycleSimulation extends App {
   private val mediumSystem = if (mediumScale || mediumSmoke)
     Some(UnifiedEndToEndRtlConfig("medium", preferDspMultipliers = true,
       useBenesDistribution = distribution == "benes", outstanding = outstanding,
-      packMatchedOperands = packMatchedOperands, peRows = peRows)) else None
+      packMatchedOperands = packMatchedOperands, peRows = peRows, timingCuts = timingCuts)) else None
   private val baseCfg = if (mediumScale) mediumSystem.get.core
     else if (mediumSmoke) mediumSystem.get.core.copy(peRows = 1, macLanes = 16, fiberWidth = 8,
       pairScanMfiu = false, pairReduceMrn = false,
@@ -102,7 +104,7 @@ object EndToEndCycleSimulation extends App {
     )
   private val cfg = baseCfg.copy(preferDspMultipliers =
     sys.props.get("trapezoid.bench.dsp").map(_.toBoolean).getOrElse(mediumScale || mediumSmoke),
-    useBenesDistribution = distribution == "benes")
+    useBenesDistribution = distribution == "benes", timingCuts = timingCuts)
   private val tileCfg = TrIpTileConfig(cfg, maxColumns = dimension,
     maxRowsOverride = if (paperScale) dimension else cfg.peRows * cfg.maxFibers)
   private val matrixCfg = TrIpMatrixConfig(tileCfg,
@@ -154,7 +156,7 @@ object EndToEndCycleSimulation extends App {
     matrixCfg, gustCfg, CacheClusterConfig(cacheCfg, clusterCount = 4),
     maxCResults = dimension * dimension)
   if (mediumScale) require(systemCfg == UnifiedEndToEndRtlConfig("medium",
-    cfg.preferDspMultipliers, cfg.useBenesDistribution, outstanding, packMatchedOperands, peRows),
+    cfg.preferDspMultipliers, cfg.useBenesDistribution, outstanding, packMatchedOperands, peRows, timingCuts),
     "medium simulation and deployment must use the same sizing")
   private val fiberCacheCfg = FiberCacheConfig(cfg, cacheCfg)
 
@@ -860,6 +862,7 @@ object EndToEndCycleSimulation extends App {
   println(s"Benchmark scale: $benchmarkScale")
   println(s"Operand distribution: $distribution")
   println(s"Matched operand packing: ${cfg.packMatchedOperands}")
+  println(s"Timing cuts: ${cfg.timingCuts}")
   println(s"Matrix: ${dimension}x${dimension}; array: ${cfg.peRows} PE rows x " +
     s"${cfg.macLanes} MACs; cache: ${systemCfg.clusters.clusterCount} clusters x " +
     s"${systemCfg.clusters.banksPerCluster} banks")

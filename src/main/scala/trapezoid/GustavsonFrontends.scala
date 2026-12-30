@@ -474,7 +474,8 @@ class TrGtSubrowScheduler(
     }
   }
   val preloadActive = aContextPrepared.asBits.orR && !finishSeen
-  val acceptingPushes = running || preloadActive
+  val terminalPending = if (cfg.timingCuts) RegInit(False) else False
+  val acceptingPushes = (running || preloadActive) && !terminalPending
   for (subrow <- 0 until subrows) {
     fifos.io.pushes(subrow).valid := io.bPush(subrow).valid && acceptingPushes
     fifos.io.pushes(subrow).payload := io.bPush(subrow).payload
@@ -645,8 +646,15 @@ class TrGtSubrowScheduler(
   // Use an explicit empty terminal command.  A visible head may share neither
   // row nor column with another visible head, so attaching finish to a partial
   // coordinate batch could close the temporal merge too early.
-  val issueFinal = running && finishSeen &&
+  val canClose = running && finishSeen &&
     acceptedThisCycle === 0 && !anyFifoValid && pendingBElements === 0
+  val issueFinal = if (cfg.timingCuts) {
+    when(canClose) { terminalPending := True }
+    when(io.clear || io.start.fire || (terminalPending && engine.io.command.fire)) {
+      terminalPending := False
+    }
+    terminalPending
+  } else canClose
   val scheduledCommand = PERowCommand(cfg)
   scheduledCommand.mode := TrapezoidDataflow.TrGt
   scheduledCommand.endOfTile := issueFinal
@@ -734,7 +742,8 @@ class TrGsSpatialEngine(
   private val slots = tileCfg.accumulatorEntries
   private val writebackGroups = slots / cfg.cacheLineWords
   private val writebackGroupIndexWidth = scala.math.max(1, log2Up(writebackGroups))
-  private val inFlightWidth = log2Up(cfg.responseFifoDepth + 5)
+  private val inFlightWidth = if (cfg.timingCuts) cfg.peOutstandingWidth
+    else log2Up(cfg.responseFifoDepth + 5)
   private val responseIndexWidth = scala.math.max(1, log2Up(cfg.outputLanes))
   private val bankIndexWidth = log2Up(cfg.localBanks)
   private val accumulatorWordsPerBank = slots / cfg.localBanks
@@ -1075,8 +1084,13 @@ class TrGsSpatialEngine(
     }
   }
 
+  val bankStageValid = if (cfg.timingCuts)
+    Vec((0 until cfg.localBanks).map(_ => RegInit(False))) else null
+  val bankStageBusy = if (cfg.timingCuts) bankStageValid.asBits.orR else False
   val bankGrants = Vec(Bits(cfg.outputLanes bits), cfg.localBanks)
   for (bank <- 0 until cfg.localBanks) {
+    val canStage = if (cfg.timingCuts && externalAccumulatorStorage)
+      !bankStageValid(bank) || !storageBankBusy(bank) else True
     var earlierMatch: Bool = False
     for (lane <- 0 until cfg.outputLanes) {
       val result = responseReg.results(lane)
@@ -1086,14 +1100,15 @@ class TrGsSpatialEngine(
       val resultLineAddress = (resultWordInBank >> cfg.localWordIndexWidth)
         .resize(cfg.localAddressWidth)
       val resultWordOffset = resultWordInBank.resize(cfg.localWordIndexWidth)
-      val samePendingSlot = if (externalAccumulatorStorage && !externalPe) {
+      val samePendingSlot = if (!cfg.timingCuts && externalAccumulatorStorage && !externalPe) {
         storageBankBusy(bank) &&
           resultLineAddress === storageUpdateAddress(bank) &&
           resultWordOffset === storageUpdateWord(bank)
       } else False
       val bankMatches = pendingResults(lane) && result.valid &&
         result.column(bankIndexWidth - 1 downto 0) === bank &&
-        (if (externalAccumulatorStorage)
+        (if (cfg.timingCuts) canStage && !io.clear
+        else if (externalAccumulatorStorage)
           !storageBankBusy(bank) || samePendingSlot else True)
       bankGrants(bank)(lane) := bankMatches && !earlierMatch
       earlierMatch = earlierMatch || bankMatches
@@ -1113,8 +1128,9 @@ class TrGsSpatialEngine(
   val storageUpdatesBusy = if (externalAccumulatorStorage) {
     storageBankBusy.asBits.orR
   } else False
-  val responseDrained = responseActive &&
-    (!pendingResults.orR || !remainingResults.orR) &&
+  val responseDrained = if (cfg.timingCuts)
+    responseActive && !pendingResults.orR && !bankStageBusy && !storageUpdatesBusy
+  else responseActive && (!pendingResults.orR || !remainingResults.orR) &&
     !storageUpdatesBusy && !updateReadsIssued.orR
   val grantedNewEntry = Bits(cfg.localBanks bits)
   val grantedUpdates = Bits(cfg.localBanks bits)
@@ -1127,8 +1143,18 @@ class TrGsSpatialEngine(
     for (lane <- 0 until cfg.outputLanes) {
       when(bankGrants(bank)(lane)) { grantLane := lane }
     }
-    val grantFound = bankGrants(bank).orR
-    val result = responseReg.results(grantLane)
+    val hasGrant = bankGrants(bank).orR
+    val (grantFound, result) = if (cfg.timingCuts) {
+      val staged = Reg(MatrixResult(cfg))
+      val consume = bankStageValid(bank) && !io.clear &&
+        (if (externalAccumulatorStorage) !storageBankBusy(bank) else True)
+      when(consume || io.clear) { bankStageValid(bank) := False }
+      when(hasGrant) {
+        staged := responseReg.results(grantLane)
+        bankStageValid(bank) := True
+      }
+      (consume, staged)
+    } else (hasGrant, responseReg.results(grantLane))
     val slot = result.column(tileCfg.entryIndexWidth - 1 downto 0)
     val wordInBank = (slot >> bankIndexWidth)
       .resize(tileCfg.entryIndexWidth)
@@ -1140,9 +1166,13 @@ class TrGsSpatialEngine(
     val coordinateCollision = tileRow =/= result.row ||
       expectedColumn =/= result.column
     val selectedSlotValid = Bool()
-    selectedSlotValid := False
-    for (entry <- 0 until slots) {
-      when(slot === entry) { selectedSlotValid := slotValidAt(entry) }
+    if (cfg.timingCuts) {
+      selectedSlotValid := slotValid(bank)(wordInBank.resized)
+    } else {
+      selectedSlotValid := False
+      for (entry <- 0 until slots) {
+        when(slot === entry) { selectedSlotValid := slotValidAt(entry) }
+      }
     }
     grantedNewEntry(bank) := responseActive && grantFound &&
       !coordinateCollision && !selectedSlotValid
@@ -1205,8 +1235,12 @@ class TrGsSpatialEngine(
             io.accumulatorStorage.writes(bank).payload.address := lineAddress
             io.accumulatorStorage.writes(bank).payload.data := directData
             io.accumulatorStorage.writes(bank).payload.mask := directMask
-            for (entry <- 0 until slots) {
-              when(slot === entry) { slotValidAt(entry) := True }
+            if (cfg.timingCuts) {
+              slotValid(bank)(wordInBank.resized) := True
+            } else {
+              for (entry <- 0 until slots) {
+                when(slot === entry) { slotValidAt(entry) := True }
+              }
             }
           }
         } else {
@@ -1405,7 +1439,7 @@ class TrGsSpatialEngine(
       pendingResults := 0
     }
   }
-  when(responseActive && (pendingResults.orR || storageUpdatesBusy)) {
+  when(responseActive && (pendingResults.orR || bankStageBusy || storageUpdatesBusy)) {
     accumulatorCycles := accumulatorCycles + 1
     accumulatorUpdates := accumulatorUpdates +
       CountOne(grantedUpdates).resize(32) + CountOne(completedRmw).resize(32)

@@ -44,13 +44,14 @@ object UnifiedEndToEndRtlConfig {
   def apply(scale: String, preferDspMultipliers: Boolean,
       useBenesDistribution: Boolean = false,
       outstanding: Option[Int] = None, packMatchedOperands: Boolean = false,
-      peRows: Option[Int] = None): EndToEndSystemConfig = {
+      peRows: Option[Int] = None, timingCuts: Boolean = false): EndToEndSystemConfig = {
     val (sizedCore, dimension) = core(scale)
     require(peRows.forall(rows => scale == "medium" && (rows == 1 || rows == sizedCore.peRows)),
       "--pe-rows supports 1 or 16 for Unified medium")
     val folded = scale == "medium" && useBenesDistribution
     val cfg = sizedCore.copy(preferDspMultipliers = preferDspMultipliers,
       peRows = peRows.getOrElse(sizedCore.peRows), packMatchedOperands = packMatchedOperands,
+      timingCuts = timingCuts,
       useBenesDistribution = useBenesDistribution,
       foldMfiu = folded, pipelineBenes = folded,
       pairScanMfiu = folded, pairReduceMrn = folded,
@@ -130,7 +131,7 @@ object GenerateUnifiedEndToEndSystem extends App {
   private val outputDirectory = Paths.get(options.getOrElse(
     "output", s"generated-unified-$scale")).toAbsolutePath.normalize()
   require(options.keySet.subsetOf(Set("scale", "output", "dsp", "distribution", "outstanding",
-    "pe-rows", "pack-matched-operands")), "unknown generator option")
+    "pe-rows", "pack-matched-operands", "timing-cuts")), "unknown generator option")
   private val dspOption = options.getOrElse("dsp", if (scale == "medium") "true" else "false")
   require(Set("true", "false").contains(dspOption), "--dsp must be true or false")
   private val distribution = options.getOrElse("distribution", if (scale == "medium") "benes" else "crossbar")
@@ -141,6 +142,7 @@ object GenerateUnifiedEndToEndSystem extends App {
     useBenesDistribution = distribution == "benes",
     outstanding = options.get("outstanding").map(_.toInt),
     packMatchedOperands = options.get("pack-matched-operands").exists(_.toBoolean),
+    timingCuts = options.get("timing-cuts").exists(_.toBoolean),
     peRows = options.get("pe-rows").map(_.toInt))
 
   Files.createDirectories(outputDirectory)
@@ -181,6 +183,7 @@ object GenerateUnifiedEndToEndSystem extends App {
   println("Top module: UnifiedEndToEndSystem")
   println(s"Operand distribution: $distribution")
   println(s"Matched operand packing: ${systemCfg.core.packMatchedOperands}")
+  println(s"Timing cuts: ${systemCfg.core.timingCuts}")
   println(s"Shared array: ${systemCfg.core.peRows} PE rows x " +
     s"${systemCfg.core.macLanes} MAC lanes")
   println(s"Cache: ${systemCfg.cache.capacityBytes} bytes, ${systemCfg.cache.lineWidth}-bit line, " +

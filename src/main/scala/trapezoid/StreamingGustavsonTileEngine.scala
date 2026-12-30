@@ -116,6 +116,7 @@ class GustavsonTileEngine(
   // array scheduler already performs the per-subrow radix-K B-stream merge, so
   // this drain is only a bounded capacity barrier, not a B-row order epoch.
   val trGtDrainEpoch = RegInit(False)
+  val trGtTailSealed = RegInit(False)
   val trGtLastIssuedValid = Vec((0 until bankCount).map(_ => RegInit(False)))
   val trGtLastIssuedRow = Vec((0 until bankCount).map(_ =>
     Reg(UInt(cfg.coordinateWidth bits)) init 0))
@@ -222,7 +223,7 @@ class GustavsonTileEngine(
     io.command.payload.mode === TrapezoidDataflow.TrGt &&
       trGtCommandOrderRegresses.orR
   val trGtCommandWindow = state === StreamingGustavsonState.MergeCompare &&
-    mergingTrGt && !inputDone && !trGtDrainEpoch &&
+    mergingTrGt && !inputDone && !trGtDrainEpoch && !trGtTailSealed &&
     trGtHeadReservationAvailable && !trGtCommandStartsNewEpoch &&
     io.command.payload.mode === TrapezoidDataflow.TrGt &&
     trGtCommandTagCount < U(trGtOutstandingDepth,
@@ -437,6 +438,7 @@ class GustavsonTileEngine(
   }
   when(state === StreamingGustavsonState.Accept) {
     trGtDrainEpoch := False
+    trGtTailSealed := False
   }
 
   // A response is a packed batch, so compute a stable per-source write
@@ -582,6 +584,7 @@ class GustavsonTileEngine(
       when(!oldAvailable && !newAvailable && temporalOutstanding === 0 &&
           trGtCommandTagCount === 0 && !trGtCommandFire) {
         when(mergeCommitValid) {
+          when(mergingTrGt) { trGtTailSealed := True }
           val canStore = writeIndex < tileCfg.accumulatorEntries
           writeEnable := canStore
           writeEntry := mergeCommitEntry
@@ -654,6 +657,7 @@ class GustavsonTileEngine(
             oldReadArrivalConsumed := True
           }
           when(mergeControl.io.consumeLeft) {
+            when(mergingTrGt && !newAvailable) { trGtTailSealed := True }
             when(oldEntryValid) {
               when(oldNextValid) {
                 oldEntry := oldNextEntry
@@ -749,6 +753,7 @@ class GustavsonTileEngine(
     temporalOutstanding := 0
     mergeCommitValid := False
     trGtDrainEpoch := False
+    trGtTailSealed := False
     inputDone := False
     mergingTrGt := False
     for (source <- 0 until bankCount) {

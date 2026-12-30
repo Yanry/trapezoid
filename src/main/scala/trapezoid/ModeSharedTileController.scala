@@ -22,7 +22,7 @@ class ModeSharedTileController(
       core => new TrapezoidPERow(core)
 ) extends Component {
   private val cfg = tripCfg.core
-  private val peInFlightWidth = log2Up(cfg.pePipelineStages + 2)
+  private val peInFlightWidth = cfg.peOutstandingWidth
   require(gustavsonCfg.core == cfg,
     "TrIP, TrGT, and TrGS must use the same PE-row configuration")
 

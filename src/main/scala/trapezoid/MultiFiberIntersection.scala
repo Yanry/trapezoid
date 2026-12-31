@@ -180,15 +180,28 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
     val baseWidth = cfg.macLaneIndexWidth + 1
     val base = Mux(count >= cfg.macLanes, U(cfg.macLanes, baseWidth bits), count.resize(baseWidth))
 
+    def stage[T <: Data](value: T): T =
+      if (cfg.timingCuts) RegNextWhen(value, append) else value
+
+    val packValid = if (cfg.timingCuts) {
+      val valid = RegInit(False)
+      when(step) { valid := append }
+      when(io.consume) { valid := False }
+      step && valid
+    } else append
+    val packCommon = stage(common)
+    val packBase = stage(base)
+    val packPair = stage(pair)
+
     def pack(mask: Bits, values: Vec[SInt]): RankPack = {
       val select = new RankPack(1, cfg.fiberWidth)
       select.io.base := 0
-      select.io.valid := mask
-      select.io.data := common
+      select.io.valid := stage(mask)
+      select.io.data := packCommon
       val packed = new RankPack(cfg.dataWidth, cfg.macLanes)
-      packed.io.base := base
+      packed.io.base := packBase
       packed.io.valid := select.io.write & select.io.packedData
-      packed.io.data := values.asBits
+      packed.io.data := stage(values.asBits)
       packed
     }
     val packedA = pack(aMask, io.aValues(row))
@@ -199,7 +212,9 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
       visited := visited | selected
       count := count + CountOne(common).resize(cfg.matchCountWidth)
     }
-    when(step) { done := !(pending & ~selected).orR }
+    when(step) {
+      done := (if (cfg.timingCuts) !pending.orR else !(pending & ~selected).orR)
+    }
     when(io.consume) {
       visited := 0
       count := 0
@@ -214,10 +229,10 @@ class MultiFiberIntersection(cfg: TrapezoidConfig) extends Component {
       val storedA = Reg(SInt(cfg.dataWidth bits))
       val storedB = Reg(SInt(cfg.dataWidth bits))
       val storedPair = Reg(UInt(log2Up(pairs) bits))
-      when(append && packedA.io.write(lane)) {
+      when(packValid && packedA.io.write(lane)) {
         storedA := aWords(lane).asSInt
         storedB := bWords(lane).asSInt
-        storedPair := pair
+        storedPair := packPair
       }
       val route = io.routes(lane)
       route.valid := count > lane

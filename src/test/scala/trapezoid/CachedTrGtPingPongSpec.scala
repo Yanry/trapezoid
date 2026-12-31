@@ -118,8 +118,12 @@ abstract class CachedTrGtChecks(timingCuts: Boolean) extends AnyFunSuite {
     .addSimulatorFlag("-LDFLAGS -std=c++14")
 
   test("TrGT collects the next group while the current group executes") {
-    simConfig.compile(new CachedTrGtSubrowAdapter(systemCfg,
-      externalScheduler = true)).doSim { dut =>
+    simConfig.compile {
+      val adapter = new CachedTrGtSubrowAdapter(systemCfg, externalScheduler = true)
+      adapter.requestOutstanding.foreach(_.simPublic())
+      adapter.prefetchOccupancy.foreach(_.simPublic())
+      adapter
+    }.doSim { dut =>
       dut.clockDomain.forkStimulus(10)
       dut.io.clear #= false
       dut.io.rowCommand.valid #= false
@@ -187,11 +191,36 @@ abstract class CachedTrGtChecks(timingCuts: Boolean) extends AnyFunSuite {
         dut.io.rowCommand.valid #= false
       }
 
+      if (timingCuts) {
+        issue(row = 1, value = 3, base = 48)
+        dut.clockDomain.waitSampling(20)
+        sleep(1)
+        assert(dut.io.cacheRequest.valid.toBoolean)
+        assert(dut.io.cacheRequest.payload.address.toInt == 48)
+        dut.io.clear #= true
+        dut.clockDomain.waitSampling()
+        dut.io.clear #= false
+        sleep(1)
+        assert(!dut.io.cacheRequest.valid.toBoolean)
+      }
       issue(row = 1, value = 3, base = 16)
       issue(row = 2, value = 5, base = 32)
+      if (timingCuts) {
+        dut.clockDomain.waitSampling(20)
+        sleep(1)
+        assert(dut.prefetchOccupancy.forall(_.toInt == 1))
+        assert(dut.requestOutstanding.forall(_.toInt == 0))
+        for (_ <- 0 until 4) {
+          assert(dut.io.cacheRequest.valid.toBoolean)
+          assert(dut.io.cacheRequest.payload.address.toInt == 16)
+          assert(dut.io.cacheRequest.payload.requestId.toInt == 0)
+          dut.clockDomain.waitSampling()
+        }
+      }
       val requestIds = Seq(acceptRequest(), acceptRequest())
-      respond(requestIds.head)
-      respond(requestIds.last)
+      assert(dut.requestOutstanding.forall(_.toInt == 1))
+      requestIds.reverse.foreach(respond)
+      assert(dut.requestOutstanding.forall(_.toInt == 0))
 
       var timeout = 0
       while ((dut.io.aLoadCompleteState.toBigInt != 3 ||

@@ -1573,6 +1573,38 @@ sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=medium-smoke 
 
 该缩比回归用于检查时序切分后的功能和握手。完整 128×128 矩阵、固定 Beneš 和 5 拍 AXI 延迟的参考实验尚未在本地复跑。缩比数据不能用于推断部署加速比。
 
+## 9.15 v0.109 MFIU 与 TrGT 请求流水（2026-12-31）
+
+沿用 `--timing-cuts=true` 开启 §9.14 和本节的优化。MFIU 的新寄存级还需要 `--pack-matched-operands=true`。如需单独复现 §9.14，请使用 `df1f297`。PE 数量、每行 128 条乘法 lane、两级 Beneš、三级 PairReduce 和四级共享 MRN 均保持原配置。
+
+- **MFIU** 在选出一对非空 fiber 后锁存两组 values、两张 mask、交集、Pair ID 和写入基址。下一拍用两级 RankPack 处理这对操作数，同时选择下一对。无暂停时，非空命令有 P 对有效 fiber 就需要 P+1 拍，空命令仍为 1 拍。计数在选择时预留，最后一对写回后才置 `complete`。暂停保持寄存内容，`consume` 清除流水有效位。DenseIP 满掩码仍直通。
+- **TrGT 命令** 在子行选择和 temporal merge 引擎之间加入两项、一拍 FIFO。单行 medium 每项 194 位，包含 group ID、endOfTile 和 4 个 B 元素，元素的 valid 表示选中该子行。入队才弹出 B，出队时按 group ID 读取原有 A 上下文。终止命令只入队一次，引擎接收后才释放上下文。保留 `trGtTailSealed`。
+- **TrGT 预取** 在 cache 入口前加入两项、一拍 FIFO。每项 37 位，包含地址和已编码 group、source、line 的 request ID。入队时推进源游标、轮转仲裁并预留容量，cache 接收时按队首 ID 增加对应 group 的 outstanding。响应按返回 ID 写入预取 SRAM，消费该行才释放容量。两条 FIFO 随 `clear` 清空。
+
+**生成与检查**
+
+```bash
+sbt -batch 'Compile/runMain trapezoid.GenerateUnifiedEndToEndSystem --scale=medium --pe-rows=1 --distribution=benes --dsp=true --pack-matched-operands=true --timing-cuts=true --output=generated-unified-medium-1row-v109'
+sbt -batch 'Test/runMain trapezoid.EndToEndCycleSimulation --scale=medium-smoke --timing-cuts=true --samples=1 --ms-basis-points=4000 --measurements=target/timing-v109-on.csv'
+
+FPGA_SCALE=medium FPGA_RTL_DIR=generated-unified-medium-1row-v109 \
+FPGA_CLOCK_NS=33.333 FPGA_ROUTE=1 FPGA_OUT=target/u250-v109-30MHz \
+vivado -mode batch -source scripts/synth-unified-fpga.tcl
+```
+
+先用 33.333 ns 检查 30 MHz，再改用 30 ns 和独立输出目录检查 33.33 MHz。单行部署 RTL 已生成，Verilator lint 在 `-Wno-fatal` 下通过，仍有位宽和常量比较警告。未运行 Vivado 或上板验证。
+
+**缩比 Verilator 对照**
+
+与 §9.14 相同的 16×16 输入、1 行 × 16 lane、MS 密度 40%。24 项逐元素校验通过，对比 v0.108 的 `timing-v108-on.csv`，每项校验和、有效乘积数和 DMA 读写请求数一致。TrGT 周期如下。
+
+| 版本 | HS × HS | HS × MS | HS × D | MS × MS | MS × D | D × D |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v0.108 | 421 | 498 | 526 | 7845 | 12005 | 25862 |
+| v0.109 | 423 | 500 | 528 | 7954 | 12137 | 26134 |
+
+缩比测试的 DenseIP、TrIP、TrGS 周期均未变化。该配置使用在线 Beneš，未启用匹配打包。新 MFIU 由 128 lane 的 400 组输入及四模式单 PE 反压测试单独验证。完整 128×128 的 5 拍 AXI 实验仍需另测。
+
 ## 10. 后续要实现论文级趋势，需要继续对齐的项目
 
 按优先级建议：

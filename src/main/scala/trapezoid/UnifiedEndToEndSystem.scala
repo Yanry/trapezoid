@@ -1056,14 +1056,25 @@ class CachedTrGtSubrowAdapter(
   val requestAIndex = prefetchAIndex(requestContext)
   val requestLineIndex = nextRequestIndex(requestContext)(requestAIndex)
   val requestBaseAddress = readDescriptor(requestGroup, requestAIndex).bBaseAddress
-  io.cacheRequest.valid := !io.clear &&
+  val prefetchRequest = Stream(CacheReadRequest(cacheCfg))
+  prefetchRequest.valid := !io.clear &&
     (foregroundCanIssue || backgroundCanIssue)
-  io.cacheRequest.payload.address :=
+  prefetchRequest.payload.address :=
     (requestBaseAddress + requestLineIndex.resized).resized
-  io.cacheRequest.payload.requestId :=
+  prefetchRequest.payload.requestId :=
     (requestGroup.asBits ## requestAIndex.asBits ##
       requestLineIndex(lineIdWidth - 1 downto 0).asBits).asUInt.resized
-  when(io.cacheRequest.fire) {
+  if (cfg.timingCuts) {
+    val requestFifo = new StreamFifoLowLatency(CacheReadRequest(cacheCfg),
+      depth = 2, latency = 1, useVec = false)
+    requestFifo.io.flush := io.clear
+    requestFifo.io.push << prefetchRequest
+    io.cacheRequest << requestFifo.io.pop.haltWhen(io.clear)
+  } else {
+    io.cacheRequest << prefetchRequest
+  }
+  val issuedGroup = io.cacheRequest.payload.requestId(lineIdWidth + sourceIdWidth)
+  when(prefetchRequest.fire) {
     nextRequestIndex(requestContext)(requestAIndex) := requestLineIndex + 1
     when(foregroundCanIssue && backgroundCanIssue) {
       prefetchIssueTurn := !prefetchIssueTurn
@@ -1109,7 +1120,7 @@ class CachedTrGtSubrowAdapter(
   }
   for (group <- 0 until groupCount) {
     val groupValue = if (group == 1) True else False
-    val requestFire = io.cacheRequest.fire && requestGroup === groupValue
+    val requestFire = io.cacheRequest.fire && issuedGroup === groupValue
     val responseFire = io.cacheResponse.fire && responseGroup === groupValue
     switch(requestFire ## responseFire) {
       is(B"10") {
@@ -1157,7 +1168,7 @@ class CachedTrGtSubrowAdapter(
   }
   for (group <- 0 until groupCount) {
     val groupValue = if (group == 1) True else False
-    val requestFire = io.cacheRequest.fire && requestGroup === groupValue
+    val requestFire = prefetchRequest.fire && requestGroup === groupValue
     val consumeFire = consumeCurrentLine && executeGroup === groupValue
     switch(requestFire ## consumeFire) {
       is(B"10") {

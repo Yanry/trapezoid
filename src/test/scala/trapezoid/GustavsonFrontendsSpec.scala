@@ -526,6 +526,55 @@ abstract class GustavsonFrontendChecks(timingCuts: Boolean) extends AnyFunSuite 
     }
   }
 
+  if (timingCuts) test("TrGT queues a terminal command once and holds its context across PE stalls") {
+    simConfig.compile {
+      val dut = new TrGtSubrowScheduler(tileCfg, externalPe = true)
+      dut.issue.valid.simPublic()
+      dut.issue.ready.simPublic()
+      dut.running.simPublic()
+      dut.aContextPrepared.foreach(_.simPublic())
+      dut.engine.trGtCommandTagCount.simPublic()
+      dut
+    }.doSim { dut =>
+      dut.clockDomain.forkStimulus(10)
+      initializeTrGt(dut)
+      dut.io.peCommand.ready #= false
+      dut.io.peResponse.valid #= false
+      dut.io.peTemporalMrnInput.ready #= true
+      dut.io.peTemporalMrnOutput.valid #= false
+      dut.clockDomain.waitSampling(8)
+      loadA(dut, 0, row = 7, k = 2, value = 9, groupId = true)
+      dut.io.start.payload.mode #= TrapezoidDataflow.TrGt
+      dut.io.start.payload.groupId #= true
+      dut.io.start.valid #= true
+      dut.io.finish #= true
+      sleep(1)
+      assert(dut.io.start.ready.toBoolean)
+      dut.clockDomain.waitSampling()
+      dut.io.start.valid #= false
+      var enqueued = 0
+      for (cycle <- 0 until 12) {
+        sleep(1)
+        if (dut.issue.valid.toBoolean && dut.issue.ready.toBoolean) enqueued += 1
+        assert(dut.io.peCommand.valid.toBoolean == (cycle >= 2))
+        if (dut.io.peCommand.valid.toBoolean) {
+          assert(dut.io.peCommand.payload.endOfTile.toBoolean)
+          assert(dut.io.peCommand.payload.gustavson.a(0).value.toInt == 9)
+          assert(!dut.io.bPush(0).ready.toBoolean)
+        }
+        assert(dut.aContextPrepared(1).toBoolean && dut.running.toBoolean)
+        assert(dut.engine.trGtCommandTagCount.toInt == 0)
+        dut.clockDomain.waitSampling()
+      }
+      assert(enqueued == 1)
+      dut.io.peCommand.ready #= true
+      dut.clockDomain.waitSampling()
+      sleep(1)
+      assert(!dut.aContextPrepared(1).toBoolean && !dut.running.toBoolean)
+      assert(dut.engine.trGtCommandTagCount.toInt == 1)
+    }
+  }
+
   test("TrGT closes active sources whose B rows are empty") {
     simConfig.compile {
       val dut = new TrGtSubrowScheduler(tileCfg)

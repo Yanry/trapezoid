@@ -251,18 +251,17 @@ class TrapezoidPERow(cfg: TrapezoidConfig, shareCommandStorage: Boolean = true)
   val denseB = input.trip.b(denseBFiber)
   val useSparseTripRoute = input.mode === TrapezoidDataflow.TrIp ||
     (input.mode === TrapezoidDataflow.DenseIp && !denseFastPath)
+  private val directMfiuInput = cfg.timingCuts && cfg.packMatchedOperands
+  private def mfiuInput[T <: Data](value: T): T =
+    if (directMfiuInput) value else Mux(useSparseTripRoute, value, value.getZero)
   for (fiber <- 0 until cfg.maxFibers) {
-    mfiu.io.aValid(fiber) := useSparseTripRoute && input.trip.a(fiber).valid
-    mfiu.io.aMask(fiber) := Mux(useSparseTripRoute,
-      input.trip.a(fiber).mask, B(0, cfg.fiberWidth bits))
-    mfiu.io.bValid(fiber) := useSparseTripRoute && input.trip.b(fiber).valid
-    mfiu.io.bMask(fiber) := Mux(useSparseTripRoute,
-      input.trip.b(fiber).mask, B(0, cfg.fiberWidth bits))
+    mfiu.io.aValid(fiber) := mfiuInput(input.trip.a(fiber).valid)
+    mfiu.io.aMask(fiber) := mfiuInput(input.trip.a(fiber).mask)
+    mfiu.io.bValid(fiber) := mfiuInput(input.trip.b(fiber).valid)
+    mfiu.io.bMask(fiber) := mfiuInput(input.trip.b(fiber).mask)
     for (value <- 0 until cfg.fiberWidth) {
-      mfiu.io.aValues(fiber)(value) := Mux(useSparseTripRoute,
-        input.trip.a(fiber).values(value), S(0, cfg.dataWidth bits))
-      mfiu.io.bValues(fiber)(value) := Mux(useSparseTripRoute,
-        input.trip.b(fiber).values(value), S(0, cfg.dataWidth bits))
+      mfiu.io.aValues(fiber)(value) := mfiuInput(input.trip.a(fiber).values(value))
+      mfiu.io.bValues(fiber)(value) := mfiuInput(input.trip.b(fiber).values(value))
     }
   }
   val routeControlsReady = Bool()

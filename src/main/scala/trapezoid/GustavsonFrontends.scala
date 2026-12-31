@@ -372,6 +372,12 @@ class BankedGustavsonBFifo(cfg: TrapezoidConfig, depth: Int) extends Component {
   }
 }
 
+case class TrGtIssue(cfg: TrapezoidConfig) extends Bundle {
+  val groupId = Bool()
+  val heads = Vec(GustavsonB(cfg), cfg.localBanks)
+  val endOfTile = Bool()
+}
+
 /** Four-subrow TrGT front end.
   *
   * Each stationary A value owns a B-row FIFO inside its subrow's physical
@@ -648,49 +654,67 @@ class TrGtSubrowScheduler(
   // coordinate batch could close the temporal merge too early.
   val canClose = running && finishSeen &&
     acceptedThisCycle === 0 && !anyFifoValid && pendingBElements === 0
-  val issueFinal = if (cfg.timingCuts) {
+  val terminalQueued = if (cfg.timingCuts) RegInit(False) else False
+  val issueFinal = if (cfg.timingCuts) terminalPending else canClose
+  val issue = Stream(TrGtIssue(cfg))
+  issue.valid := !io.clear && running && !terminalQueued &&
+    ((selectedValid && everySubrowSafe) || issueFinal)
+  issue.payload.groupId := runningContext
+  issue.payload.endOfTile := issueFinal
+  for (subrow <- 0 until subrows) {
+    val element = issue.payload.heads(subrow)
+    val head = fifos.io.pops(subrow).payload
+    element.valid := selectedSubrows(subrow) && !issueFinal
+    element.aIndex := head.aIndex
+    element.k := head.k
+    element.column := head.column
+    element.value := head.value
+  }
+  val dispatch = if (cfg.timingCuts) {
+    val commandFifo = new StreamFifoLowLatency(TrGtIssue(cfg),
+      depth = 2, latency = 1, useVec = false)
+    commandFifo.io.flush := io.clear
+    commandFifo.io.push << issue
     when(canClose) { terminalPending := True }
-    when(io.clear || io.start.fire || (terminalPending && engine.io.command.fire)) {
+    when(issue.fire && issueFinal) { terminalQueued := True }
+    when(io.clear || io.start.fire || (engine.io.command.fire && engine.io.command.payload.endOfTile)) {
       terminalPending := False
+      terminalQueued := False
     }
-    terminalPending
-  } else canClose
+    commandFifo.io.pop
+  } else issue
+  val dispatchContext = dispatch.payload.groupId.asUInt
   val scheduledCommand = PERowCommand(cfg)
   scheduledCommand.mode := TrapezoidDataflow.TrGt
-  scheduledCommand.endOfTile := issueFinal
+  scheduledCommand.endOfTile := dispatch.payload.endOfTile
   scheduledCommand.responseTag := 0
   scheduledCommand.trip := TrIpPayload(cfg).getZero
   for (subrow <- 0 until subrows;
        offset <- 0 until cfg.macLanesPerSubrow) {
     val index = subrow * cfg.macLanesPerSubrow + offset
     scheduledCommand.gustavson.a(index).valid :=
-      aLoaded(runningContext.asUInt)(subrow)(offset) &&
-        aStorage(runningContext.asUInt)(subrow)(offset).valid
+      aLoaded(dispatchContext)(subrow)(offset) &&
+        aStorage(dispatchContext)(subrow)(offset).valid
     scheduledCommand.gustavson.a(index).row :=
-      aStorage(runningContext.asUInt)(subrow)(offset).row
+      aStorage(dispatchContext)(subrow)(offset).row
     scheduledCommand.gustavson.a(index).k :=
-      aStorage(runningContext.asUInt)(subrow)(offset).k
+      aStorage(dispatchContext)(subrow)(offset).k
     scheduledCommand.gustavson.a(index).value :=
-      aStorage(runningContext.asUInt)(subrow)(offset).value
+      aStorage(dispatchContext)(subrow)(offset).value
   }
   for (lane <- 0 until cfg.cacheLineWords) {
     if (lane < subrows) {
-      scheduledCommand.gustavson.b(lane).valid := selectedSubrows(lane)
-      scheduledCommand.gustavson.b(lane).aIndex := fifos.io.pops(lane).payload.aIndex
-      scheduledCommand.gustavson.b(lane).k := fifos.io.pops(lane).payload.k
-      scheduledCommand.gustavson.b(lane).column := fifos.io.pops(lane).payload.column
-      scheduledCommand.gustavson.b(lane).value := fifos.io.pops(lane).payload.value
+      scheduledCommand.gustavson.b(lane) := dispatch.payload.heads(lane)
     } else {
       scheduledCommand.gustavson.b(lane) := GustavsonB(cfg).getZero
     }
   }
 
-  engine.io.command.valid := !io.clear && running &&
-    ((selectedValid && everySubrowSafe) || issueFinal)
+  engine.io.command.valid := !io.clear && dispatch.valid
+  dispatch.ready := !io.clear && engine.io.command.ready
   engine.io.command.payload := scheduledCommand
   for (subrow <- 0 until subrows) {
-    fifos.io.pops(subrow).ready := engine.io.command.fire &&
-      selectedSubrows(subrow)
+    fifos.io.pops(subrow).ready := issue.fire && issue.payload.heads(subrow).valid
     when(fifos.io.pops(subrow).fire) {
       lastIssuedValid(subrow) := True
       lastIssuedRow(subrow) := subrowHeadRow(subrow)
@@ -701,10 +725,10 @@ class TrGtSubrowScheduler(
   when(issuedThisCycle =/= 0) {
     issuedBElements := issuedBElements + issuedThisCycle
   }
-  when(engine.io.command.fire && issueFinal) {
+  when(engine.io.command.fire && dispatch.payload.endOfTile) {
     running := False
     finishSeen := False
-    aContextPrepared(runningContext.asUInt) := False
+    aContextPrepared(dispatchContext) := False
   }
 
   when(io.clear) {

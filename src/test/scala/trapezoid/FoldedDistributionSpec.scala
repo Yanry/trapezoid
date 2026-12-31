@@ -50,9 +50,11 @@ class FoldedDistributionSpec extends AnyFunSuite {
     }
   }
 
-  for ((paired, matched) <- Seq(false -> false, true -> false, true -> true))
-    test(s"128-lane folded MFIU holds routes and counts overflow (paired=$paired, matched=$matched)") {
-    sim.compile(new MultiFiberIntersection(cfg.copy(pairScanMfiu = paired, packMatchedOperands = matched))).doSim { dut =>
+  for ((paired, matched, timingCuts) <- Seq((false, false, false), (true, false, false),
+      (true, true, false), (true, true, true)))
+    test(s"128-lane folded MFIU holds routes and counts overflow (paired=$paired, matched=$matched, timingCuts=$timingCuts)") {
+    sim.compile(new MultiFiberIntersection(cfg.copy(pairScanMfiu = paired,
+      packMatchedOperands = matched, timingCuts = timingCuts))).doSim { dut =>
       dut.clockDomain.forkStimulus(10)
       dut.io.run #= false
       dut.io.consume #= false
@@ -91,7 +93,8 @@ class FoldedDistributionSpec extends AnyFunSuite {
           if a(i).testBit(k) && b(j).testBit(k)) yield (i,j,k)
         dut.io.run #= true
         val routeSteps = a.map(m => (b.count(n => (m & n) != 0) + 1) / 2).sum
-        val steps = if (matched) math.max(1, expected.map(entry => (entry._1, entry._2)).distinct.size)
+        val pairCount = expected.map(entry => (entry._1, entry._2)).distinct.size
+        val steps = if (matched) math.max(1, pairCount + (if (timingCuts) 1 else 0))
           else if (!paired) math.max(1, a.count(_ != 0))
           else Seq(1, routeSteps, as.keys.map(_._1).toSet.size, bs.keys.map(_._1).toSet.size).max
         for (step <- 0 until steps) {

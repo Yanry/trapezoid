@@ -126,6 +126,7 @@ class BankedGustavsonBMergeFifoCore(cfg: TrapezoidConfig) extends Component {
     // radix-K selector waits forever for the already exhausted source.
     val sourceClosed = in Vec(Bits(sourcesPerBank bits), cfg.localBanks)
     val sourceActive = in Vec(Bits(sourcesPerBank bits), cfg.localBanks)
+    val rowSelect = out Vec(Bits(sourcesPerBank bits), cfg.localBanks)
     val storage = master(LocalBufferBus(cfg))
     val pushes = Vec(slave(Stream(GustavsonB(cfg))), cfg.localBanks)
     val pops = Vec(master(Stream(GustavsonB(cfg))), cfg.localBanks)
@@ -179,13 +180,7 @@ class BankedGustavsonBMergeFifoCore(cfg: TrapezoidConfig) extends Component {
     }
     io.pushes(bank).ready := !io.clear && io.active && pushHasSpace
 
-    val selectedValid = Bool()
-    val selectedSource = UInt(sourceIndexWidth bits)
-    val selectedPayload = GustavsonB(cfg)
-    selectedValid := False
-    selectedSource := 0
-    selectedPayload := GustavsonB(cfg).getZero
-    val sourceWins = Vec(Bool(), sourcesPerBank)
+    val sourceWins = Bits(sourcesPerBank bits)
     for (source <- 0 until sourcesPerBank) {
       val candidate = io.sourceActive(bank)(source) && headValids(bank)(source)
       val earlierCandidate = (0 until sourcesPerBank).map { other =>
@@ -198,11 +193,8 @@ class BankedGustavsonBMergeFifoCore(cfg: TrapezoidConfig) extends Component {
           (lower || sameEarlier)
       }.reduce(_ || _)
       sourceWins(source) := candidate && !earlierCandidate
-      when(sourceWins(source)) {
-        selectedValid := True
-        selectedSource := source
-        selectedPayload := headPayloads(bank)(source)
-      }
+      io.rowSelect(bank)(source) := sourceWins(source) &&
+        headPayloads(bank)(source).aIndex === bank * sourcesPerBank + source
     }
 
     val everySourceReady = (0 until sourcesPerBank).map { source =>
@@ -211,8 +203,9 @@ class BankedGustavsonBMergeFifoCore(cfg: TrapezoidConfig) extends Component {
           totalCounts(bank)(source) === 0)
     }.reduce(_ && _)
     io.pops(bank).valid := !io.clear && io.active && everySourceReady &&
-      selectedValid
-    io.pops(bank).payload := selectedPayload
+      sourceWins.orR
+    io.pops(bank).payload.assignFromBits(
+      MuxOH.or(sourceWins, headPayloads(bank).map(_.asBits)))
     val popFire = io.pops(bank).fire
 
     val refillValid = Bool()
@@ -287,16 +280,11 @@ class BankedGustavsonBMergeFifoCore(cfg: TrapezoidConfig) extends Component {
       }
       readPending(bank) := False
     }
-    when(popFire) {
-      for (source <- 0 until sourcesPerBank) {
-        when(selectedSource === source) { headValids(bank)(source) := False }
-      }
-    }
-
     for (source <- 0 until sourcesPerBank) {
       val pushesSource = io.pushes(bank).fire && pushSource === source
       val readsSource = issueRead && refillSource === source
-      val popsSource = popFire && selectedSource === source
+      val popsSource = popFire && sourceWins(source)
+      when(popsSource) { headValids(bank)(source) := False }
       switch(pushesSource ## readsSource) {
         is(B"10") { storedCounts(bank)(source) :=
           storedCounts(bank)(source) + 1 }
@@ -454,14 +442,24 @@ class TrGtSubrowScheduler(
   val fifos = new BankedGustavsonBMergeFifoCore(cfg)
   fifos.io.clear := io.clear
   fifos.io.active := (if (externalFifoStorage) io.fifoStorageActive else True)
+  val startContext = io.start.payload.groupId.asUInt
+  val activeMask = Vec(Bits(cfg.macLanesPerSubrow bits), subrows)
+  val activeRows = Vec(Vec(UInt(cfg.coordinateWidth bits), cfg.macLanesPerSubrow), subrows)
   for (subrow <- 0 until subrows; source <- 0 until cfg.macLanesPerSubrow) {
     val index = subrow * cfg.macLanesPerSubrow + source
-    fifos.io.sourceActive(subrow)(source) :=
-      aLoaded(runningContext.asUInt)(subrow)(source) &&
-        aStorage(runningContext.asUInt)(subrow)(source).valid
+    val item = aStorage(startContext)(subrow)(source)
+    val eligible = RegInit(False)
+    when(io.start.fire) {
+      eligible := aContextPrepared(startContext) &&
+        aLoaded(startContext)(subrow)(source) && item.valid
+    }
+    when(io.clear) { eligible := False }
+    activeMask(subrow)(source) := eligible
+    activeRows(subrow)(source) := RegNextWhen(item.row, io.start.fire)
     fifos.io.sourceClosed(subrow)(source) :=
       io.sourceFinish(index) || finishSeen
   }
+  fifos.io.sourceActive := activeMask
   if (externalFifoStorage) {
     for (bank <- 0 until cfg.localBanks) {
       io.fifoStorage.writes(bank) := fifos.io.storage.writes(bank)
@@ -582,30 +580,15 @@ class TrGtSubrowScheduler(
   val subrowBaseRow = Vec(UInt(cfg.coordinateWidth bits), subrows)
   val subrowHeadRow = Vec(UInt(cfg.coordinateWidth bits), subrows)
   for (subrow <- 0 until subrows) {
-    val activeSources = (0 until cfg.macLanesPerSubrow).map { source =>
-      aLoaded(runningContext.asUInt)(subrow)(source) &&
-        aStorage(runningContext.asUInt)(subrow)(source).valid
-    }
-    subrowActive(subrow) := activeSources.reduce(_ || _)
-    subrowBaseRow(subrow) := 0
-    for (source <- (0 until cfg.macLanesPerSubrow).reverse) {
-      when(activeSources(source)) {
-        subrowBaseRow(subrow) :=
-          aStorage(runningContext.asUInt)(subrow)(source).row
-      }
-    }
+    val activeSources = activeMask(subrow)
+    val rows = activeRows(subrow).map(_.asBits)
+    subrowActive(subrow) := activeSources.orR
+    subrowBaseRow(subrow) := MuxOH.or(OHMasking.first(activeSources), rows).asUInt
     subrowClosed(subrow) := (0 until cfg.macLanesPerSubrow).map { source =>
       val index = subrow * cfg.macLanesPerSubrow + source
       !activeSources(source) || io.sourceFinish(index) || finishSeen
     }.reduce(_ && _) && fifos.io.occupancy(subrow) === 0
-    subrowHeadRow(subrow) := 0
-    for (source <- 0 until cfg.macLanesPerSubrow) {
-      when(fifos.io.pops(subrow).payload.aIndex ===
-          subrow * cfg.macLanesPerSubrow + source) {
-        subrowHeadRow(subrow) :=
-          aStorage(runningContext.asUInt)(subrow)(source).row
-      }
-    }
+    subrowHeadRow(subrow) := MuxOH.or(fifos.io.rowSelect(subrow), rows).asUInt
   }
 
   val anyFifoValid = fifos.io.pops.map(_.valid).reduce(_ || _)
